@@ -197,6 +197,7 @@ pub async fn wait(
     State(hub): State<Arc<Hub>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
+    let _wait_guard = hub.enter_wait();
     let start = Instant::now();
     let a = &hub.activity;
     let Some(idle) = millis(&q, "idle", DEFAULT_IDLE) else {

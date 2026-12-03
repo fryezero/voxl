@@ -188,6 +188,7 @@ async fn stats(State(s): State<AppState>) -> Response {
                 "min_rtt_ms": c.min_rtt_ms.load(Ordering::Relaxed), "queue_ms": c.delay.lock().queue_ms as u64, "delivered_kbps": (c.delivered.lock().rate_bps / 1000.0) as u64})
         })
         .collect();
+    let enc = s.hub.encoder_info.lock().clone();
     let body = serde_json::json!({
         "captured": st.captured.load(Ordering::Relaxed),
         "encoded": st.encoded.load(Ordering::Relaxed),
@@ -203,6 +204,16 @@ async fn stats(State(s): State<AppState>) -> Response {
         "damage_events": crate::capture::DAMAGE_EVENTS.load(Ordering::Relaxed),
         "damage_wait_us_total": st.damage_wait_us.load(Ordering::Relaxed),
         "send_lat_us_total": st.send_lat_us.load(Ordering::Relaxed),
+        "capture_active": s.hub.capture_active.load(Ordering::Relaxed),
+        "paused": s.hub.paused.load(Ordering::Relaxed),
+        "encoder": {
+            "backend": enc.backend,
+            "codec": enc.codec,
+            "fps": enc.fps,
+            "max_kbps": enc.max_kbps,
+            "crf": enc.crf,
+            "preset": enc.preset,
+        },
         "clients": clients,
     });
     (
@@ -316,7 +327,33 @@ fn num<T: std::str::FromStr>(it: &mut std::str::Split<'_, char>) -> Option<T> {
     it.next()?.trim().parse().ok()
 }
 
-fn send_input(hub: &Hub, client: &Client, event: InputEvent) {
+pub(crate) fn handle_binary(s: &AppState, client: &Arc<Client>, b: Bytes) {
+    if s.read_only || b.len() <= 1 {
+        return;
+    }
+    match b[0] {
+        0x11 => {
+            send_input(
+                &s.hub,
+                client,
+                InputEvent::Clipboard(crate::desktop::ClipContent::Image(b[1..].to_vec())),
+            );
+        }
+        0x12 | 0x13 => {
+            if let Some(tx) = &s.mic {
+                let data = b.slice(1..);
+                let _ = tx.send(if b[0] == 0x12 {
+                    crate::mic::MicMsg::Opus(client.id, data)
+                } else {
+                    crate::mic::MicMsg::Pcm(client.id, data)
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn send_input(hub: &Hub, client: &Client, event: InputEvent) {
     let input = hub.input.lock();
     #[cfg(target_os = "macos")]
     if client.id < hub.input_floor.load(Ordering::Relaxed) {
@@ -334,7 +371,12 @@ fn send_input(hub: &Hub, client: &Client, event: InputEvent) {
 /// microphone, resizing) and is dropped. The web client keeps the same list.
 const READ_ONLY_COMMANDS: &[&str] = &["a", "v", "au", "kf", "po"];
 
-fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collections::VecDeque<u32>) {
+pub(crate) fn handle_text(
+    s: &AppState,
+    c: &Arc<Client>,
+    t: &str,
+    rtts: &mut std::collections::VecDeque<u32>,
+) {
     let (cmd, rest) = t.split_once(',').unwrap_or((t, ""));
     // --read-only: accept only what watching needs, right where commands are applied,
     // so a client that ignores the hello flag cannot drive the desktop, whatever
@@ -462,6 +504,46 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
                     .store(*rtts.iter().min().unwrap(), Ordering::Relaxed);
             }
         }
+        // cf,key=val,key=val...: live stream settings from client toolbar.
+        "cf" => {
+            let mut patch = crate::hub::StreamConfigPatch::default();
+            for pair in rest.split(',') {
+                let Some((k, v)) = pair.split_once('=') else {
+                    continue;
+                };
+                match k.trim() {
+                    "codec" => patch.codec = crate::encoder::Codec::parse(v),
+                    "fps" => patch.fps = v.trim().parse().ok(),
+                    "crf" => patch.crf = v.trim().parse().ok(),
+                    "kbps" => patch.max_kbps = v.trim().parse().ok(),
+                    "preset" => {
+                        let name = v.trim();
+                        patch.preset_name = Some(name.to_string());
+                        match name {
+                            "crisp" => {
+                                patch.crf = Some(16.0);
+                                patch.max_kbps = Some(40_000);
+                            }
+                            "balanced" => {
+                                patch.crf = Some(22.0);
+                                patch.max_kbps = Some(25_000);
+                            }
+                            "smooth" => {
+                                patch.crf = Some(26.0);
+                                patch.max_kbps = Some(20_000);
+                            }
+                            "low" => {
+                                patch.crf = Some(30.0);
+                                patch.max_kbps = Some(5_000);
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            s.hub.request_config(patch);
+        }
         _ => {}
     }
 }
@@ -489,6 +571,7 @@ mod tests {
         "kf",
         "po,1",
         "ds,4294967295",
+        "cf,preset=crisp,codec=hevc,fps=120",
     ];
 
     /// Sends every command to a server that has input, a microphone and resizing wired
@@ -544,6 +627,52 @@ mod tests {
         assert_eq!(input, 0, "input events from a read-only viewer");
         assert_eq!(mic, 0, "microphone messages from a read-only viewer");
         assert!(!resized, "a read-only viewer resized the desktop");
+    }
+
+    #[test]
+    fn live_config_command_updates_hub_and_respects_read_only() {
+        let hub = Hub::new();
+        let s_ro = AppState {
+            hub: hub.clone(),
+            #[cfg(target_os = "linux")]
+            display: None,
+            audio: true,
+            epoch: Instant::now(),
+            files: Arc::new(crate::files::Files {
+                #[cfg(target_os = "linux")]
+                drops: Default::default(),
+                root: std::env::temp_dir(),
+                upload: false,
+                download: false,
+                default_dir: String::new(),
+                max_upload_bytes: 0,
+            }),
+            mic: None,
+            resize: false,
+            read_only: true,
+            recorder: crate::record::Recorder::new(hub.clone(), Duration::from_secs(1)),
+            index: Bytes::new(),
+            favicon: Bytes::new(),
+            favicon_type: "image/x-icon",
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let client = hub.add_client(tx);
+        let mut rtts = Default::default();
+        handle_text(&s_ro, &client, "cf,preset=crisp,codec=hevc,fps=120", &mut rtts);
+        assert!(
+            hub.config_req.lock().is_none(),
+            "read-only viewer must not alter config"
+        );
+
+        let mut s_rw = s_ro;
+        s_rw.read_only = false;
+        handle_text(&s_rw, &client, "cf,preset=crisp,codec=hevc,fps=120", &mut rtts);
+        let req = hub.config_req.lock().take().expect("config_req populated");
+        assert_eq!(req.codec, Some(crate::encoder::Codec::Hevc));
+        assert_eq!(req.fps, Some(120));
+        assert_eq!(req.crf, Some(16.0));
+        assert_eq!(req.max_kbps, Some(40_000));
+        assert_eq!(req.preset_name.as_deref(), Some("crisp"));
     }
 
     #[test]

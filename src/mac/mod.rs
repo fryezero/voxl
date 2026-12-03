@@ -14,9 +14,11 @@ pub mod capture;
 pub mod desktop;
 pub mod ffi;
 pub mod input;
+pub mod menubar;
 pub mod mic;
 pub mod screen;
 pub mod stream;
+pub mod vt;
 
 use ffi::*;
 use parking_lot::Mutex;
@@ -52,6 +54,7 @@ struct Settings {
     max_pixels: f64,
     fps: u32,
     show_cursor: bool,
+    chroma: crate::convert::Chroma,
 }
 
 static SETTINGS: Mutex<Settings> = Mutex::new(Settings {
@@ -62,6 +65,7 @@ static SETTINGS: Mutex<Settings> = Mutex::new(Settings {
     max_pixels: 2560.0 * 1600.0,
     fps: 60,
     show_cursor: false,
+    chroma: crate::convert::Chroma::Yuv420,
 });
 
 /// Reads the macOS options and checks the privacy permissions voxl needs.
@@ -217,6 +221,31 @@ pub fn display() -> u32 {
     SETTINGS.lock().display
 }
 
+/// Ensures the selected display ID is currently active (displays can get a new
+/// CoreGraphics ID after sleep/wake or monitor plug/unplug).
+pub fn ensure_active_display(arg: Option<&str>) {
+    let cur = display();
+    let active = active_displays();
+    if active.contains(&cur) {
+        return;
+    }
+    let next = pick_display(arg);
+    if next != 0 {
+        let bounds = unsafe { CGDisplayBounds(next) };
+        let mut s = SETTINGS.lock();
+        s.display = next;
+        if !s.explicit_scale {
+            s.scale = Some(auto_scale(
+                bounds.size.width,
+                bounds.size.height,
+                native_scale(next),
+                s.max_pixels,
+            ));
+        }
+        log::info!("display {cur} gone; switched to active display {next}");
+    }
+}
+
 pub struct DisplayRequest {
     pub id: u32,
     pub sender: std::sync::mpsc::Sender<input::InputEvent>,
@@ -275,6 +304,26 @@ pub fn display_info() -> serde_json::Value {
 
 pub fn fps() -> u32 {
     SETTINGS.lock().fps
+}
+
+pub fn set_fps(fps: u32) {
+    SETTINGS.lock().fps = fps.clamp(1, 240);
+}
+
+pub fn chroma() -> crate::convert::Chroma {
+    SETTINGS.lock().chroma
+}
+
+pub fn set_chroma(c: crate::convert::Chroma) {
+    SETTINGS.lock().chroma = c;
+}
+
+pub fn has_screen_recording_permission() -> bool {
+    unsafe { CGPreflightScreenCaptureAccess() }
+}
+
+pub fn has_accessibility_permission() -> bool {
+    unsafe { AXIsProcessTrusted() }
 }
 
 pub fn show_cursor() -> bool {

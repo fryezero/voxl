@@ -1,11 +1,9 @@
-// Wire protocol between the browser and the server (src/server.rs), and the messages
-// the page and its worker exchange. One WebSocket carries everything: binary messages
-// start with a type byte, text messages are JSON from the server and short
-// comma-separated commands from the client.
+// Wire protocol between the browser and the server (src/server.rs & src/wt.rs), and the
+// messages the page and its worker exchange.
 
 /** Type byte of binary messages. */
 export const Bin = {
-	/** Server: H.264 stripe update (16-byte header, then Annex-B). */
+	/** Server: H.264 / HEVC stripe update (16-byte header, then Annex-B). */
 	Video: 0x01,
 	/** Server: Opus desktop audio. */
 	Audio: 0x02,
@@ -21,7 +19,7 @@ export const Bin = {
 	MicPcm: 0x13,
 } as const;
 
-/** A horizontal band of the screen encoded as its own H.264 stream: [y, height]. */
+/** A horizontal band of the screen encoded as its own video stream: [y, height]. */
 export type Stripe = [y: number, h: number];
 
 export interface FilesConfig {
@@ -30,6 +28,20 @@ export interface FilesConfig {
 	download: boolean;
 	/** Folder (relative to the shared root) the panel opens and uploads into. */
 	dir: string;
+}
+
+export interface EncoderInfo {
+	backend: string;
+	codec: string;
+	fps: number;
+	maxKbps: number;
+	crf: number;
+	preset: string;
+}
+
+export interface WebTransportConfig {
+	port: number;
+	certHash: string;
 }
 
 export interface Hello {
@@ -48,6 +60,12 @@ export interface Hello {
 	resize?: { scale: number };
 	/** macOS: one shared display, selected by its CoreGraphics ID. */
 	displays?: { selected: number; available: { id: number; name: string }[] };
+	/** Active encoder metadata. */
+	encoder?: EncoderInfo;
+	/** Optional WebTransport (HTTP/3 QUIC) endpoint metadata. */
+	webtransport?: WebTransportConfig;
+	/** True when streaming is paused via the host menu bar. */
+	paused?: boolean;
 }
 
 /** JSON text messages from the server. */
@@ -76,6 +94,19 @@ export const cmd = {
 	display: (id: number) => `ds,${id}`,
 	keyframe: 'kf',
 	pong: (sent: number) => `po,${sent}`,
+	/** Live stream config update (codec, fps, preset, crf, kbps). */
+	config: (kv: Record<string, string | number>) =>
+		'cf,' +
+		Object.entries(kv)
+			.map(([k, v]) => `${k}=${v}`)
+			.join(','),
+} as const;
+
+/** Wire codec ID carried in byte 13 of the 16-byte video header. */
+export const WireCodec = {
+	H264: 0,
+	Hevc: 1,
+	H264_444: 2,
 } as const;
 
 /** Header of a video message (after the type byte). */
@@ -87,6 +118,8 @@ export interface VideoHeader {
 	stripe: number;
 	/** Stripe updates that make up this frame. */
 	parts: number;
+	/** Codec ID: 0 = H.264, 1 = HEVC, 2 = H.264 4:4:4. */
+	codecId: number;
 }
 
 export function parseVideoHeader(b: Uint8Array): VideoHeader {
@@ -98,6 +131,7 @@ export function parseVideoHeader(b: Uint8Array): VideoHeader {
 		pipe: u32(6),
 		stripe: b[10],
 		parts: b[12],
+		codecId: b[13],
 	};
 }
 export const VIDEO_HEADER_BYTES = 16;
@@ -110,6 +144,12 @@ export interface StripeFrame {
 	frame: VideoFrame;
 }
 
+export interface SupportedCodecs {
+	h264: boolean;
+	hevc: boolean;
+	h264_444: boolean;
+}
+
 export interface Stats {
 	t: 'stats';
 	fps: number;
@@ -120,6 +160,8 @@ export interface Stats {
 	stripes: number;
 	dropped: number;
 	queue: number;
+	renderer: 'webgl2' | '2d' | 'video';
+	transport: 'wt' | 'ws';
 }
 
 /** Worker -> page. Server messages other than ping and close are forwarded as is. */
@@ -128,17 +170,19 @@ export type FromWorker =
 	| { t: 'status'; s: 'open' | 'closed' }
 	| { t: 'cursor'; buf: ArrayBuffer }
 	| { t: 'clipImage'; buf: ArrayBuffer }
+	| { t: 'codecs'; supported: SupportedCodecs }
 	| { t: 'log'; s: string }
 	| Stats
 	| Exclude<ServerMessage, { t: 'ping' } | { t: 'close' }>;
 
 /** Page -> worker. */
 export type ToWorker =
-	| { t: 'init'; canvas: OffscreenCanvas; url: string; presentToMain: boolean }
+	| { t: 'init'; canvas: OffscreenCanvas; url: string; presentToMain: boolean; sharpen?: number }
 	| { t: 'send'; d: string }
 	| { t: 'sendBin'; d: ArrayBuffer }
 	| { t: 'video'; on: boolean }
-	| { t: 'audioPort'; port: MessagePort };
+	| { t: 'audioPort'; port: MessagePort }
+	| { t: 'sharpen'; amount: number };
 
 /** Worker -> desktop audio worklet: one decoded chunk, planar. */
 export interface PcmChunk {

@@ -166,6 +166,7 @@ impl Capturer {
             }
             let _ = write(&wake_w, &[1u8]);
         };
+        let chroma = super::chroma();
         let stream = stream::start(
             display,
             "capture",
@@ -179,8 +180,12 @@ impl Capturer {
                     flags: objc2_core_media::CMTimeFlags::Valid,
                     epoch: 0,
                 });
-                cfg.setPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
-                cfg.setColorMatrix(&*(kCGDisplayStreamYCbCrMatrix_ITU_R_601_4 as *const CFString));
+                if chroma == crate::convert::Chroma::Yuv444 {
+                    cfg.setPixelFormat(kCVPixelFormatType_32BGRA);
+                } else {
+                    cfg.setPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+                    cfg.setColorMatrix(&*(kCGDisplayStreamYCbCrMatrix_ITU_R_601_4 as *const CFString));
+                }
                 // Convert to sRGB on the GPU: without this, wide-gamut displays (P3) are
                 // captured in their native space and shown desaturated as BT.709/sRGB.
                 cfg.setColorSpaceName(&*(kCGColorSpaceSRGB as *const CFString));
@@ -190,7 +195,7 @@ impl Capturer {
                 // it has to be in the video.
                 cfg.setShowsCursor(super::show_cursor() || !super::desktop::cursor_readable());
                 cfg.setCaptureResolution(SCCaptureResolutionType::Best);
-                cfg.setQueueDepth(6);
+                cfg.setQueueDepth(3);
             },
             on_frame,
         )?;
@@ -299,20 +304,34 @@ impl Capturer {
     }
 
     /// Make the newest frame the current one. Every ScreenCaptureKit frame is a whole
-    /// screen, so the band doesn't matter.
+    /// screen, so the band doesn't matter. Does not lock CPU memory until `convert` or
+    /// `snapshot` actually needs it, keeping the VideoToolbox GPU path zero-copy.
     pub fn grab(&mut self, _band: Band) -> Result<(), String> {
-        if let Some(mut f) = self.next.take() {
-            f.lock();
+        if let Some(f) = self.next.take() {
             self.current = Some(f);
         }
         Ok(())
     }
 
+    /// Zero-copy retained handle to the current `CVPixelBuffer` for VideoToolbox.
+    pub fn pixel_buffer(&self) -> Option<super::vt::RetainedPixelBuffer> {
+        let f = self.current.as_ref()?;
+        unsafe {
+            if CVPixelBufferGetWidth(f.pb) != self.width as usize
+                || CVPixelBufferGetHeight(f.pb) != self.height as usize
+            {
+                return None;
+            }
+        }
+        Some(super::vt::RetainedPixelBuffer::retain(f.pb))
+    }
+
     /// Convert rows [y0, y1) of the current frame into `dst`.
-    pub fn convert(&self, dst: &mut crate::convert::I420, y0: usize, y1: usize, threads: usize) {
-        let Some(f) = &self.current else {
+    pub fn convert(&mut self, dst: &mut crate::convert::I420, y0: usize, y1: usize, threads: usize) {
+        let Some(f) = self.current.as_mut() else {
             return;
         };
+        f.lock();
         unsafe {
             let pb = f.pb;
             if CVPixelBufferGetWidth(pb) != self.width as usize
@@ -320,16 +339,27 @@ impl Capturer {
             {
                 return;
             }
-            crate::convert::convert_nv12_band(
-                CVPixelBufferGetBaseAddressOfPlane(pb, 0),
-                CVPixelBufferGetBytesPerRowOfPlane(pb, 0),
-                CVPixelBufferGetBaseAddressOfPlane(pb, 1),
-                CVPixelBufferGetBytesPerRowOfPlane(pb, 1),
-                dst,
-                y0,
-                y1.min(self.height as usize),
-                threads,
-            );
+            if CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_32BGRA {
+                crate::convert::convert_bgra_to_i444_band(
+                    CVPixelBufferGetBaseAddress(pb),
+                    CVPixelBufferGetBytesPerRow(pb),
+                    dst,
+                    y0,
+                    y1.min(self.height as usize),
+                    threads,
+                );
+            } else {
+                crate::convert::convert_nv12_band(
+                    CVPixelBufferGetBaseAddressOfPlane(pb, 0),
+                    CVPixelBufferGetBytesPerRowOfPlane(pb, 0),
+                    CVPixelBufferGetBaseAddressOfPlane(pb, 1),
+                    CVPixelBufferGetBytesPerRowOfPlane(pb, 1),
+                    dst,
+                    y0,
+                    y1.min(self.height as usize),
+                    threads,
+                );
+            }
         }
     }
 
@@ -342,24 +372,37 @@ impl Capturer {
         self.grab(self.full())?;
         let (w, h) = (self.width as usize, self.height as usize);
         let mut out = vec![0u8; w * h * 4];
-        let Some(f) = &self.current else {
+        let Some(f) = self.current.as_mut() else {
             return Ok(out);
         };
+        f.lock();
         unsafe {
             let pb = f.pb;
             if CVPixelBufferGetWidth(pb) != w || CVPixelBufferGetHeight(pb) != h {
                 return Ok(out);
             }
-            let (ys, uvs) = (
-                CVPixelBufferGetBytesPerRowOfPlane(pb, 0),
-                CVPixelBufferGetBytesPerRowOfPlane(pb, 1),
-            );
-            let y = std::slice::from_raw_parts(CVPixelBufferGetBaseAddressOfPlane(pb, 0), ys * h);
-            let uv = std::slice::from_raw_parts(
-                CVPixelBufferGetBaseAddressOfPlane(pb, 1),
-                uvs * h.div_ceil(2),
-            );
-            crate::convert::nv12_to_bgrx(y, ys, uv, uvs, w, h, &mut out);
+            if CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_32BGRA {
+                let src = CVPixelBufferGetBaseAddress(pb);
+                let stride = CVPixelBufferGetBytesPerRow(pb);
+                for row in 0..h {
+                    std::ptr::copy_nonoverlapping(
+                        src.add(row * stride),
+                        out.as_mut_ptr().add(row * w * 4),
+                        w * 4,
+                    );
+                }
+            } else {
+                let (ys, uvs) = (
+                    CVPixelBufferGetBytesPerRowOfPlane(pb, 0),
+                    CVPixelBufferGetBytesPerRowOfPlane(pb, 1),
+                );
+                let y = std::slice::from_raw_parts(CVPixelBufferGetBaseAddressOfPlane(pb, 0), ys * h);
+                let uv = std::slice::from_raw_parts(
+                    CVPixelBufferGetBaseAddressOfPlane(pb, 1),
+                    uvs * h.div_ceil(2),
+                );
+                crate::convert::nv12_to_bgrx(y, ys, uv, uvs, w, h, &mut out);
+            }
         }
         Ok(out)
     }

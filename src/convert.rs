@@ -17,26 +17,52 @@ extern "C" {
     ) -> i32;
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Chroma {
+    Yuv420,
+    Yuv444,
+}
+
 pub struct I420 {
     pub width: usize,
+    pub chroma: Chroma,
     pub y: Vec<u8>,
     pub u: Vec<u8>,
     pub v: Vec<u8>,
 }
 
 impl I420 {
+    #[allow(dead_code)]
     pub fn new(width: usize, height: usize) -> Self {
-        let cw = width.div_ceil(2);
-        let ch = height.div_ceil(2);
+        Self::with_chroma(width, height, Chroma::Yuv420)
+    }
+
+    pub fn with_chroma(width: usize, height: usize, chroma: Chroma) -> Self {
+        let (cw, ch) = match chroma {
+            Chroma::Yuv420 => (width.div_ceil(2), height.div_ceil(2)),
+            Chroma::Yuv444 => (width, height),
+        };
         I420 {
             width,
+            chroma,
             y: vec![16; width * height],
             u: vec![128; cw * ch],
             v: vec![128; cw * ch],
         }
     }
+
     pub fn stride_uv(&self) -> usize {
-        self.width.div_ceil(2)
+        match self.chroma {
+            Chroma::Yuv420 => self.width.div_ceil(2),
+            Chroma::Yuv444 => self.width,
+        }
+    }
+
+    pub fn uv_row(&self, y: usize) -> usize {
+        match self.chroma {
+            Chroma::Yuv420 => y / 2,
+            Chroma::Yuv444 => y,
+        }
     }
 }
 
@@ -150,6 +176,41 @@ pub fn convert_nv12_band(
             for ((uv, u), v) in src.chunks_exact(2).zip(u.iter_mut()).zip(v.iter_mut()) {
                 *u = uv[0];
                 *v = uv[1];
+            }
+        }
+    });
+}
+
+/// Convert rows [y0, y1) of a BGRA/BGRX frame into I444 (BT.601 limited range).
+pub fn convert_bgra_to_i444_band(
+    src: *const u8,
+    src_stride: usize,
+    dst: &mut I420,
+    y0: usize,
+    y1: usize,
+    threads: usize,
+) {
+    let w = dst.width;
+    let (yp, up, vp) = (
+        SendPtr(dst.y.as_mut_ptr()),
+        SendPtr(dst.u.as_mut_ptr()),
+        SendPtr(dst.v.as_mut_ptr()),
+    );
+    let sp = SendPtr(src as *mut u8);
+    split_rows(y0, y1, threads, |a, b| unsafe {
+        for r in a..b {
+            let row = std::slice::from_raw_parts(sp.get().add(r * src_stride), w * 4);
+            let y_out = std::slice::from_raw_parts_mut(yp.get().add(r * w), w);
+            let u_out = std::slice::from_raw_parts_mut(up.get().add(r * w), w);
+            let v_out = std::slice::from_raw_parts_mut(vp.get().add(r * w), w);
+            for x in 0..w {
+                let p = x * 4;
+                let bv = row[p] as i32;
+                let gv = row[p + 1] as i32;
+                let rv = row[p + 2] as i32;
+                y_out[x] = (((66 * rv + 129 * gv + 25 * bv + 128) >> 8) + 16) as u8;
+                u_out[x] = (((-38 * rv - 74 * gv + 112 * bv + 128) >> 8) + 128) as u8;
+                v_out[x] = (((112 * rv - 94 * gv - 18 * bv + 128) >> 8) + 128) as u8;
             }
         }
     });

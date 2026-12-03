@@ -18,6 +18,10 @@ pub struct VideoConfig {
     pub enable_resize: bool,
     pub fps: u32,
     pub preset: String,
+    pub preset_name: String,
+    pub codec: crate::encoder::Codec,
+    pub encoder_backend: crate::encoder::EncoderBackend,
+    pub on_demand: bool,
     pub threads: u32,
     pub convert_threads: usize,
     pub crf: f32,
@@ -32,7 +36,9 @@ pub struct VideoConfig {
 }
 
 struct Job {
-    buf: Box<I420>,
+    buf: Option<Box<I420>>,
+    #[cfg(target_os = "macos")]
+    pb: Option<crate::mac::vt::RetainedPixelBuffer>,
     idx: usize,
     force_idr: bool,
     paintover: bool,
@@ -44,6 +50,8 @@ struct Job {
     mb_dirty: Option<Arc<Vec<u8>>>,
     captured_at: Instant,
     marker_ms: i64,
+    crf_override: f32,
+    po_crf_override: f32,
 }
 
 fn union(a: Option<Band>, b: Band) -> Band {
@@ -62,68 +70,213 @@ struct Pipeline {
     job_tx: mpsc::SyncSender<Job>,
     ret_rx: mpsc::Receiver<(usize, Box<I420>)>,
     encode: std::thread::JoinHandle<()>,
+    zero_copy: bool,
+}
+
+fn apply_config_patch(cfg: &mut VideoConfig, patch: crate::hub::StreamConfigPatch) -> bool {
+    let mut needs_rebuild = false;
+    if let Some(codec) = patch.codec {
+        if codec != cfg.codec {
+            cfg.codec = codec;
+            #[cfg(target_os = "macos")]
+            crate::mac::set_chroma(codec.chroma());
+            needs_rebuild = true;
+        }
+    }
+    if let Some(fps) = patch.fps {
+        let fps = fps.clamp(15, 120);
+        if fps != cfg.fps {
+            cfg.fps = fps;
+            #[cfg(target_os = "macos")]
+            crate::mac::set_fps(fps);
+            needs_rebuild = true;
+        }
+    }
+    if let Some(crf) = patch.crf {
+        cfg.crf = crf.clamp(10.0, 40.0);
+        cfg.paintover_crf = (cfg.crf - 6.0).clamp(12.0, 24.0);
+    }
+    if let Some(max_kbps) = patch.max_kbps {
+        cfg.max_kbps = max_kbps.clamp(1000, 100_000);
+    }
+    if let Some(name) = patch.preset_name {
+        cfg.preset_name = name;
+    }
+    needs_rebuild
+}
+
+fn update_hub_encoder_info(hub: &Hub, cfg: &VideoConfig, backend: &str, codec: crate::encoder::Codec) {
+    let mut info = hub.encoder_info.lock();
+    info.backend = backend.to_string();
+    info.codec = codec.as_str().to_string();
+    info.fps = cfg.fps;
+    info.max_kbps = cfg.max_kbps;
+    info.crf = cfg.crf;
+    info.preset = cfg.preset_name.clone();
 }
 
 /// Runs the pipeline. With a `Screen` (dynamic resolution), a client's size request
 /// ends the capture loop: the encoder drains, the screen is resized and the pipeline
 /// is rebuilt at the new size, and clients get the new geometry and a keyframe.
 pub fn spawn(
-    cfg: VideoConfig,
+    mut cfg: VideoConfig,
     hub: Arc<Hub>,
     mut screen: Option<crate::screen::Screen>,
 ) -> Result<(), String> {
     if let Some(s) = &screen {
         *hub.resize_max.lock() = Some(s.max());
     }
-    let mut p = build(&cfg, &hub)?;
+    #[cfg(target_os = "macos")]
+    {
+        crate::mac::set_fps(cfg.fps);
+        crate::mac::set_chroma(cfg.codec.chroma());
+        let (w, h) = crate::mac::capture_size(crate::mac::display());
+        hub.width.store(w, Ordering::Relaxed);
+        hub.height.store(h, Ordering::Relaxed);
+        hub.activity.reset(w, h);
+        *hub.stripes.lock() = stripe_layout(h, cfg.stripes);
+        let mut extra = hub.hello_extra.lock();
+        extra.insert("displays".into(), crate::mac::display_info());
+        if hub.resize_max.lock().is_some() {
+            extra.insert(
+                "resize".into(),
+                serde_json::json!({ "scale": crate::mac::resize_scale() }),
+            );
+        }
+    }
+    update_hub_encoder_info(
+        &hub,
+        &cfg,
+        if cfg!(target_os = "macos") && cfg.encoder_backend != crate::encoder::EncoderBackend::X264 && cfg.codec != crate::encoder::Codec::H264_444 {
+            "vt"
+        } else {
+            "x264"
+        },
+        cfg.codec,
+    );
+
+    let initial = if cfg.on_demand {
+        log::info!("on-demand capture enabled: waiting for first viewer or API request");
+        None
+    } else {
+        Some(build(&cfg, &hub)?)
+    };
+
     std::thread::Builder::new()
         .name("capture".into())
-        .spawn(move || loop {
-            let Pipeline {
-                mut cap,
-                job_tx,
-                ret_rx,
-                encode,
-            } = p;
-            if let Err(e) = capture_loop(&mut cap, cfg.clone(), hub.clone(), job_tx, ret_rx) {
-                #[cfg(target_os = "linux")]
-                let resized = cap.geometry_changed();
-                #[cfg(not(target_os = "linux"))]
-                let resized = false;
-                if resized {
-                    log::info!("capture geometry changed: {e}");
-                } else {
-                    log::error!("capture loop ended: {e}");
-                    std::process::exit(1);
+        .spawn(move || {
+            let mut pipeline = initial;
+            loop {
+                // Apply any pending config patches while idle/between rebuilds.
+                if let Some(patch) = hub.config_req.lock().take() {
+                    let _ = apply_config_patch(&mut cfg, patch);
+                }
+
+                // On-demand / paused wait loop: zero capture CPU and no Screen Recording indicator.
+                if (cfg.on_demand || hub.paused.load(Ordering::Relaxed)) && !hub.has_demand() {
+                    if let Some(Pipeline { cap, job_tx, encode, .. }) = pipeline.take() {
+                        drop(cap);
+                        drop(job_tx);
+                        let _ = encode.join();
+                        hub.capture_active.store(false, Ordering::Relaxed);
+                        log::info!("capture suspended (idle)");
+                    }
+                    while (cfg.on_demand || hub.paused.load(Ordering::Relaxed)) && !hub.has_demand() {
+                        hub.drain_wake();
+                        if let Some(patch) = hub.config_req.lock().take() {
+                            let _ = apply_config_patch(&mut cfg, patch);
+                            let backend = hub.encoder_info.lock().backend.clone();
+                            update_hub_encoder_info(&hub, &cfg, &backend, cfg.codec);
+                        }
+                        wait_any(&[hub.waker.waitable()], 500);
+                    }
+                }
+
+                let p = match pipeline.take() {
+                    Some(p) => p,
+                    None => {
+                        #[cfg(target_os = "macos")]
+                        {
+                            crate::mac::wake_display();
+                            crate::mac::ensure_active_display(cfg.display.as_deref());
+                        }
+                        match build(&cfg, &hub) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                hub.capture_active.store(false, Ordering::Relaxed);
+                                #[cfg(target_os = "macos")]
+                                {
+                                    log::warn!("video start deferred ({e}); retrying when ready");
+                                    hub.drain_wake();
+                                    wait_any(&[hub.waker.waitable()], 1500);
+                                    continue;
+                                }
+                                #[cfg(not(target_os = "macos"))]
+                                {
+                                    log::error!("video restart failed: {e}");
+                                    std::process::exit(1);
+                                }
+                            }
+                        }
+                    }
+                };
+
+                hub.capture_active.store(true, Ordering::Relaxed);
+                let Pipeline {
+                    mut cap,
+                    job_tx,
+                    ret_rx,
+                    encode,
+                    zero_copy,
+                } = p;
+                let res = capture_loop(&mut cap, &mut cfg, hub.clone(), job_tx, ret_rx, zero_copy);
+                drop(cap);
+                let _ = encode.join();
+                hub.capture_active.store(false, Ordering::Relaxed);
+
+                if let Err(e) = res {
+                    #[cfg(target_os = "linux")]
+                    let resized = false;
+                    #[cfg(not(target_os = "linux"))]
+                    let resized = false;
+                    let _ = resized;
+                    #[cfg(target_os = "macos")]
+                    {
+                        log::warn!("capture loop paused/restarting ({e})");
+                        hub.drain_wake();
+                        wait_any(&[hub.waker.waitable()], 1000);
+                        continue;
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        log::error!("capture loop ended: {e}");
+                        std::process::exit(1);
+                    }
+                }
+
+                #[cfg(target_os = "macos")]
+                let display_request = hub.display_req.lock().take();
+                #[cfg(target_os = "macos")]
+                if let Some(request) = display_request {
+                    hub.resize_req.lock().take();
+                    match switch_display(request, &cfg, &hub, &mut screen) {
+                        Ok(new_p) => {
+                            pipeline = Some(new_p);
+                            continue;
+                        }
+                        Err(e) => {
+                            log::warn!("display switch failed: {e}");
+                            continue;
+                        }
+                    }
+                }
+                let req = hub.resize_req.lock().take();
+                if let (Some(s), Some((w, h))) = (screen.as_mut(), req) {
+                    if let Err(e) = s.resize(w, h) {
+                        log::warn!("resize to {w}x{h} failed: {e}");
+                    }
                 }
             }
-            drop(cap);
-            let _ = encode.join();
-            #[cfg(target_os = "macos")]
-            let display_request = hub.display_req.lock().take();
-            #[cfg(target_os = "macos")]
-            if let Some(request) = display_request {
-                // A resize for the old monitor must not be applied to the new one.
-                hub.resize_req.lock().take();
-                p = switch_display(request, &cfg, &hub, &mut screen).unwrap_or_else(|e| {
-                    log::error!("display switch failed: {e}");
-                    std::process::exit(1);
-                });
-                continue;
-            }
-            let req = hub.resize_req.lock().take();
-            if let (Some(s), Some((w, h))) = (screen.as_mut(), req) {
-                if let Err(e) = s.resize(w, h) {
-                    log::warn!("resize to {w}x{h} failed: {e}");
-                }
-            }
-            p = match build(&cfg, &hub) {
-                Ok(p) => p,
-                Err(e) => {
-                    log::error!("video restart failed: {e}");
-                    std::process::exit(1);
-                }
-            };
         })
         .unwrap();
     Ok(())
@@ -176,14 +329,6 @@ fn build(cfg: &VideoConfig, hub: &Arc<Hub>) -> Result<Pipeline, String> {
     hub.width.store(w, Ordering::Relaxed);
     hub.height.store(h, Ordering::Relaxed);
     hub.activity.reset(w, h);
-    log::info!(
-        "capturing {}x{} @ {} fps, preset {} threads {}",
-        w,
-        h,
-        cfg.fps,
-        cfg.preset,
-        cfg.threads
-    );
 
     let (job_tx, job_rx) = mpsc::sync_channel::<Job>(1);
     let (ret_tx, ret_rx) = mpsc::channel::<(usize, Box<I420>)>();
@@ -203,28 +348,54 @@ fn build(cfg: &VideoConfig, hub: &Arc<Hub>) -> Result<Pipeline, String> {
             threads: fixed,
             crf: cfg.crf,
             max_kbps: cfg.max_kbps,
+            codec: cfg.codec,
+            backend: cfg.encoder_backend,
         };
         let max_threads = if cfg.adaptive_threads {
             (cfg.threads / layout.len() as u32).max(1)
         } else {
             1
         };
+        let enc = Encoder::new(&ecfg)?;
         stripes.push(Stripe {
             y: y as usize,
             h: sh as usize,
-            enc: Encoder::new(&ecfg)?,
+            enc,
             cfg: ecfg,
             max_threads,
             applied_kbps: 0,
             applied_crf: -1.0,
         });
     }
+    let backend_name = stripes
+        .first()
+        .map(|s| s.enc.backend_name())
+        .unwrap_or("x264");
+    let active_codec = stripes
+        .first()
+        .map(|s| s.enc.codec())
+        .unwrap_or(cfg.codec);
+    let zero_copy = cfg!(target_os = "macos")
+        && stripes.len() == 1
+        && stripes[0].enc.is_hardware();
+    update_hub_encoder_info(hub, cfg, backend_name, active_codec);
+    log::info!(
+        "capturing {}x{} @ {} fps, encoder {} ({}), zero_copy={}, preset {} threads {}",
+        w,
+        h,
+        cfg.fps,
+        backend_name,
+        active_codec.as_str(),
+        zero_copy,
+        cfg.preset,
+        cfg.threads
+    );
+
     *hub.stripes.lock() = layout;
     let hub2 = hub.clone();
-    let (crf, po_crf) = (cfg.crf, cfg.paintover_crf);
     let encode = std::thread::Builder::new()
         .name("encode".into())
-        .spawn(move || encode_loop(stripes, job_rx, ret_tx, hub2, crf, po_crf))
+        .spawn(move || encode_loop(stripes, job_rx, ret_tx, hub2))
         .unwrap();
     #[cfg(target_os = "macos")]
     {
@@ -247,6 +418,7 @@ fn build(cfg: &VideoConfig, hub: &Arc<Hub>) -> Result<Pipeline, String> {
         job_tx,
         ret_rx,
         encode,
+        zero_copy,
     })
 }
 
@@ -263,8 +435,9 @@ fn flow_ok(hub: &Hub, interval_ms: f64) -> bool {
         // Enough frames in flight to cover one RTT plus decode, but never more than ~rtt+120ms of queue.
         let max_n = (((rtt + 40.0) / interval_ms).ceil() as usize + 2).clamp(3, 40);
         let max_age = rtt as u128 + 120;
-        if age > 4000 {
-            // Stalled client (hidden tab, dead socket): stop letting it gate everyone.
+        // Lossy-network fast resync: recover after ~1.2s (or 4*RTT+400ms) instead of stalling 4s.
+        let stall_ms = ((rtt as u128) * 4 + 400).max(1200);
+        if age > stall_ms {
             log::warn!(
                 "client {} stalled ({} frames, {} ms); resyncing",
                 c.id,
@@ -325,6 +498,7 @@ impl RateCtl {
         }
         self.last_eval = Instant::now();
         let mut congested = false;
+        let mut severe = false;
         let mut clear = true;
         let mut rate = f64::MAX;
         let mut delivered = 0f64;
@@ -338,6 +512,9 @@ impl RateCtl {
                 0 => 40,
                 r => r,
             } as f64;
+            if q > 80.0 || age as f64 > rtt + 200.0 {
+                severe = true;
+            }
             if q > 30.0 || age as f64 > rtt + 80.0 {
                 congested = true;
                 let r = c.delivered.lock().rate_bps / 1000.0;
@@ -351,8 +528,9 @@ impl RateCtl {
             delivered = delivered.max(c.delivered.lock().rate_bps / 1000.0);
         }
         let now = Instant::now();
-        if congested && self.last_dec.elapsed() >= Duration::from_millis(300) {
-            let mut t = self.target * 0.85;
+        if congested && self.last_dec.elapsed() >= Duration::from_millis(250) {
+            let step = if severe { 0.72 } else { 0.85 };
+            let mut t = self.target * step;
             // Delivery rate only says something about capacity when we were actually
             // pushing near the target; congestion from one big frame on an idle screen
             // would otherwise pin the ceiling at a few kbps.
@@ -527,16 +705,22 @@ fn note_changes(cap: &mut Capturer, hub: &Hub) {
 
 fn capture_loop(
     cap: &mut Capturer,
-    cfg: VideoConfig,
+    cfg: &mut VideoConfig,
     hub: Arc<Hub>,
     job_tx: mpsc::SyncSender<Job>,
     ret_rx: mpsc::Receiver<(usize, Box<I420>)>,
+    zero_copy: bool,
 ) -> Result<(), String> {
     let (w, h) = (cap.width as usize, cap.height as usize);
-    let mut pool: Vec<Option<Box<I420>>> = vec![
-        Some(Box::new(I420::new(w, h))),
-        Some(Box::new(I420::new(w, h))),
-    ];
+    let chroma = cfg.codec.chroma();
+    let mut pool: Vec<Option<Box<I420>>> = if zero_copy {
+        Vec::new()
+    } else {
+        vec![
+            Some(Box::new(I420::with_chroma(w, h, chroma))),
+            Some(Box::new(I420::with_chroma(w, h, chroma))),
+        ]
+    };
     let mut pending: [Option<Band>; 2] = [Some(cap.full()), Some(cap.full())];
     let mut next_idx = 0usize;
     let interval = Duration::from_secs_f64(1.0 / cfg.fps as f64);
@@ -549,11 +733,28 @@ fn capture_loop(
     let mut rc = RateCtl::new(cfg.max_kbps as f64, cfg.min_kbps as f64);
     hub.target_kbps.store(rc.target as u32, Ordering::Relaxed);
     let mut had_clients = false;
+    let mut idle_since: Option<Instant> = None;
     let mut full_next = true;
     let mut refiner = Refiner::new(w.div_ceil(16) * h.div_ceil(16), w.div_ceil(16));
     let debug_marker = std::env::var("VOXL_DEBUG_MARKER").is_ok();
 
     loop {
+        if hub.paused.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if let Some(patch) = hub.config_req.lock().take() {
+            let needs_rebuild = apply_config_patch(cfg, patch);
+            if needs_rebuild {
+                return Ok(());
+            }
+            rc.max = cfg.max_kbps as f64;
+            rc.target = rc.target.min(rc.max);
+            hub.target_kbps.store(rc.target as u32, Ordering::Relaxed);
+            let backend = hub.encoder_info.lock().backend.clone();
+            update_hub_encoder_info(&hub, cfg, &backend, cfg.codec);
+            let hello = hub.hello();
+            hub.broadcast(|| Out::Text(hello.clone()));
+        }
         #[cfg(target_os = "macos")]
         if hub.display_req.lock().is_some() {
             return Ok(());
@@ -569,11 +770,6 @@ fn capture_loop(
         hub.drain_wake();
         let snaps = std::mem::take(&mut *hub.snapshots.lock());
         if !snaps.is_empty() {
-            // The whole current screen, whether or not anyone is watching. Damage
-            // stays pending, so the stream still sends what changed. Only the pixels
-            // are copied here (the framebuffer is live); the PNG is made off this thread.
-            // The capturer takes the damage for exactly these pixels with them, so the
-            // screenshot's seq covers what it shows and nothing drawn after it.
             let bgrx = cap.snapshot()?;
             note_changes(cap, &hub);
             let shot = Arc::new(crate::record::Snapshot {
@@ -587,7 +783,9 @@ fn capture_loop(
             }
         }
         while let Ok((i, b)) = ret_rx.try_recv() {
-            pool[i] = Some(b);
+            if i < pool.len() {
+                pool[i] = Some(b);
+            }
         }
         let clients = hub.video_clients();
         if clients.is_empty() {
@@ -596,9 +794,18 @@ fn capture_loop(
                 hub.target_kbps.store(rc.target as u32, Ordering::Relaxed);
             }
             had_clients = false;
+            if cfg.on_demand && !hub.has_demand() {
+                let since = *idle_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= Duration::from_secs(5) {
+                    return Ok(());
+                }
+            } else {
+                idle_since = None;
+            }
             wait_any(&[cap.fd(), hub.waker.waitable()], 500);
             continue;
         }
+        idle_since = None;
         rc.update(&hub, &clients);
         let want_key = clients
             .iter()
@@ -648,8 +855,8 @@ fn capture_loop(
             wait_any(&[cap.fd(), hub.waker.waitable()], 4);
             continue;
         }
-        // Need a free buffer (the encoder may still hold the other).
-        if pool[next_idx].is_none() {
+        // Need a free CPU buffer only when not running zero-copy VideoToolbox.
+        if !zero_copy && pool[next_idx].is_none() {
             match ret_rx.recv_timeout(Duration::from_millis(50)) {
                 Ok((i, b)) => pool[i] = Some(b),
                 Err(_) => continue,
@@ -711,17 +918,32 @@ fn capture_loop(
             None
         };
         let idx = next_idx;
-        let mut buf = pool[idx].take().unwrap();
-        let todo = match (pending[idx], band) {
-            (p, Some(b)) => Some(union(p, b)),
-            (p, None) => p,
-        };
-        if let Some(b) = band {
-            pending[1 - idx] = Some(union(pending[1 - idx], b));
-        }
-        pending[idx] = None;
-        if let Some(t) = todo {
-            cap.convert(&mut buf, t.y0 as usize, t.y1 as usize, cfg.convert_threads);
+        let mut buf: Option<Box<I420>> = None;
+        #[cfg(target_os = "macos")]
+        let mut pb: Option<crate::mac::vt::RetainedPixelBuffer> = None;
+
+        if zero_copy {
+            #[cfg(target_os = "macos")]
+            {
+                pb = cap.pixel_buffer();
+                if pb.is_none() {
+                    continue;
+                }
+            }
+        } else {
+            let mut b_slot = pool[idx].take().unwrap();
+            let todo = match (pending[idx], band) {
+                (p, Some(b)) => Some(union(p, b)),
+                (p, None) => p,
+            };
+            if let Some(b) = band {
+                pending[1 - idx] = Some(union(pending[1 - idx], b));
+            }
+            pending[idx] = None;
+            if let Some(t) = todo {
+                cap.convert(&mut b_slot, t.y0 as usize, t.y1 as usize, cfg.convert_threads);
+            }
+            buf = Some(b_slot);
         }
         let t2 = Instant::now();
         hub.stats
@@ -787,6 +1009,8 @@ fn capture_loop(
         if job_tx
             .send(Job {
                 buf,
+                #[cfg(target_os = "macos")]
+                pb,
                 idx,
                 force_idr: want_key,
                 paintover,
@@ -795,6 +1019,8 @@ fn capture_loop(
                 band,
                 captured_at: origin,
                 marker_ms,
+                crf_override: cfg.crf,
+                po_crf_override: cfg.paintover_crf,
             })
             .is_err()
         {
@@ -844,7 +1070,9 @@ impl<T> Copy for SendPtr<T> {}
 
 struct StripeJob {
     /// Valid until the worker replies: the encode loop waits for every stripe.
-    buf: SendPtr<I420>,
+    buf: Option<SendPtr<I420>>,
+    #[cfg(target_os = "macos")]
+    pb: Option<crate::mac::vt::RetainedPixelBuffer>,
     ts: i64,
     force_idr: bool,
     /// A paint-over or refinement pass (`crf` is the paint-over CRF).
@@ -855,7 +1083,7 @@ struct StripeJob {
     mb_cols: usize,
 }
 
-type StripeResult = (usize, Option<(bool, Vec<u8>)>);
+type StripeResult = (usize, Option<(bool, u8, Vec<u8>)>);
 
 /// x264's sliced threading costs ~3x the CPU of one thread on desktop content (and on
 /// small updates is even slower), so a stripe encodes single-threaded and only fans out
@@ -1052,16 +1280,13 @@ fn stripe_worker(
     };
     let mut motion = MotionQuality::default();
     while let Ok(job) = rx.recv() {
-        let buf = unsafe { &*job.buf.0 };
         let is_motion = !job.force_idr && !job.paintover;
-        let crf = if is_motion {
+        let crf = if is_motion && !s.enc.is_hardware() {
             motion.crf(job.crf)
         } else {
             job.crf
         };
         if job.force_idr {
-            // A keyframe is what a new viewer sees first; don't starve it to the
-            // steady-state frame budget (up to ~8 frames' worth at 4x the cap).
             let boost = job.cap.saturating_mul(4).max(16_000);
             s.enc
                 .set_rate_buf(job.crf, boost, boost / s.cfg.fps.max(1) * 8);
@@ -1075,39 +1300,84 @@ fn stripe_worker(
                 s.applied_kbps = job.cap;
             }
         }
-        let suv = buf.stride_uv();
-        let planes = Planes {
-            y: &buf.y[s.y * buf.width..],
-            u: &buf.u[(s.y / 2) * suv..],
-            v: &buf.v[(s.y / 2) * suv..],
-            stride_y: buf.width,
-            stride_uv: suv,
-        };
         let mut out = Vec::with_capacity(64 << 10);
         out.resize(HDR, 0);
-        // x264 wants X264_MBINFO_CONSTANT (1) on unchanged macroblocks of this stripe.
-        let mut info = job.mb_dirty.as_ref().map(|d| {
-            let rows = s.h.div_ceil(16);
-            let start = (s.y / 16) * job.mb_cols;
-            d[start..start + rows * job.mb_cols]
-                .iter()
-                .map(|&x| (x == 0) as u8)
-                .collect::<Vec<u8>>()
-        });
-        // Changed macroblocks in this stripe (all of them without a damage map).
         let stripe_mbs = s.h.div_ceil(16) * job.mb_cols;
-        let changed = info
-            .as_ref()
-            .map_or(stripe_mbs, |m| m.iter().filter(|&&c| c == 0).count());
         let te = Instant::now();
-        let r = s.enc.encode(
-            &planes,
-            job.ts,
-            job.force_idr,
-            None,
-            info.as_deref_mut(),
-            &mut out,
-        );
+        let (r, changed) = {
+            #[cfg(target_os = "macos")]
+            if let Some(pb) = job.pb.as_ref() {
+                (
+                    s.enc
+                        .encode_pixel_buffer(pb.0, job.ts, job.force_idr, &mut out),
+                    stripe_mbs,
+                )
+            } else {
+                let buf = unsafe { &*job.buf.expect("cpu buf").0 };
+                let suv = buf.stride_uv();
+                let uv_y = buf.uv_row(s.y);
+                let planes = Planes {
+                    y: &buf.y[s.y * buf.width..],
+                    u: &buf.u[uv_y * suv..],
+                    v: &buf.v[uv_y * suv..],
+                    stride_y: buf.width,
+                    stride_uv: suv,
+                };
+                let mut info = job.mb_dirty.as_ref().map(|d| {
+                    let rows = s.h.div_ceil(16);
+                    let start = (s.y / 16) * job.mb_cols;
+                    d[start..start + rows * job.mb_cols]
+                        .iter()
+                        .map(|&x| (x == 0) as u8)
+                        .collect::<Vec<u8>>()
+                });
+                let ch = info
+                    .as_ref()
+                    .map_or(stripe_mbs, |m| m.iter().filter(|&&c| c == 0).count());
+                let enc_r = s.enc.encode(
+                    &planes,
+                    job.ts,
+                    job.force_idr,
+                    None,
+                    info.as_deref_mut(),
+                    &mut out,
+                );
+                (enc_r, ch)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let buf = unsafe { &*job.buf.expect("cpu buf").0 };
+                let suv = buf.stride_uv();
+                let uv_y = buf.uv_row(s.y);
+                let planes = Planes {
+                    y: &buf.y[s.y * buf.width..],
+                    u: &buf.u[uv_y * suv..],
+                    v: &buf.v[uv_y * suv..],
+                    stride_y: buf.width,
+                    stride_uv: suv,
+                };
+                let mut info = job.mb_dirty.as_ref().map(|d| {
+                    let rows = s.h.div_ceil(16);
+                    let start = (s.y / 16) * job.mb_cols;
+                    d[start..start + rows * job.mb_cols]
+                        .iter()
+                        .map(|&x| (x == 0) as u8)
+                        .collect::<Vec<u8>>()
+                });
+                let ch = info
+                    .as_ref()
+                    .map_or(stripe_mbs, |m| m.iter().filter(|&&c| c == 0).count());
+                let enc_r = s.enc.encode(
+                    &planes,
+                    job.ts,
+                    job.force_idr,
+                    None,
+                    info.as_deref_mut(),
+                    &mut out,
+                );
+                (enc_r, ch)
+            }
+        };
         if debug {
             let cpu_now = thread_cpu_us();
             log::info!(
@@ -1118,7 +1388,7 @@ fn stripe_worker(
                 out.len()
             );
         }
-        if s.max_threads > 1 {
+        if s.max_threads > 1 && !s.enc.is_hardware() {
             if let Some(t) = gov.want(
                 te.elapsed().as_secs_f64() * 1000.0,
                 changed as f64,
@@ -1133,8 +1403,6 @@ fn stripe_worker(
                             "stripe {i}: encoder now {t} thread(s) (encode {:.1} ms)",
                             gov.ewma_ms
                         );
-                        // A fresh encoder opens with an IDR on its next frame, and
-                        // its rate control starts over.
                         s.enc = e;
                         motion = MotionQuality::default();
                         s.applied_kbps = 0;
@@ -1146,6 +1414,7 @@ fn stripe_worker(
                 }
             }
         }
+        let codec_id = s.enc.codec().wire_id();
         let res = match r {
             Ok(e) => {
                 let size = is_motion.then(|| MotionSize {
@@ -1155,7 +1424,7 @@ fn stripe_worker(
                     crf: job.crf,
                 });
                 motion.note(&e, crf, size);
-                (out.len() > HDR).then_some((e.keyframe, out))
+                (out.len() > HDR).then_some((e.keyframe, codec_id, out))
             }
             Err(e) => {
                 log::error!("{e}");
@@ -1173,8 +1442,6 @@ fn encode_loop(
     rx: mpsc::Receiver<Job>,
     ret: mpsc::Sender<(usize, Box<I420>)>,
     hub: Arc<Hub>,
-    crf: f32,
-    po_crf: f32,
 ) {
     let epoch = Instant::now();
     let mut frame_id: u32 = 0;
@@ -1197,7 +1464,7 @@ fn encode_loop(
             (tx, h)
         })
         .collect();
-    while let Ok(job) = rx.recv() {
+    while let Ok(mut job) = rx.recv() {
         let t0 = Instant::now();
         let selected: Vec<bool> = stripes
             .iter()
@@ -1210,17 +1477,25 @@ fn encode_loop(
             })
             .collect();
         if !selected.iter().any(|&x| x) {
-            let _ = ret.send((job.idx, job.buf));
+            if let Some(b) = job.buf {
+                let _ = ret.send((job.idx, b));
+            }
             continue;
         }
         let target = hub.target_kbps.load(Ordering::Relaxed);
-        let want_crf = if job.paintover { po_crf } else { crf };
-        // Each stripe may use up to twice its area share of the budget; the delay-based
-        // controller reins the total in if several stripes move at once.
+        let want_crf = if job.paintover {
+            job.po_crf_override
+        } else {
+            job.crf_override
+        };
         let share = ((target as u64 * 2) / n as u64).max(target as u64 / n as u64 + 1) as u32;
         let ts = job.captured_at.duration_since(epoch).as_millis() as i64;
-        // Persistent per-stripe workers keep each encoder's state warm in one core's cache.
-        let buf_ptr = SendPtr(&*job.buf as *const I420);
+        let buf_ptr = job.buf.as_ref().map(|b| SendPtr(&**b as *const I420));
+        let mb_cols = job
+            .buf
+            .as_ref()
+            .map(|b| b.width.div_ceil(16))
+            .unwrap_or_else(|| (hub.width.load(Ordering::Relaxed) as usize).div_ceil(16));
         let mut pending = 0;
         for (i, &on) in selected.iter().enumerate() {
             if on {
@@ -1229,26 +1504,32 @@ fn encode_loop(
                 } else {
                     share
                 };
+                #[cfg(target_os = "macos")]
+                let stripe_pb = if i == 0 { job.pb.take() } else { None };
                 let _ = workers[i].0.send(StripeJob {
                     buf: buf_ptr,
+                    #[cfg(target_os = "macos")]
+                    pb: stripe_pb,
                     ts,
                     force_idr: job.force_idr,
                     paintover: job.paintover,
                     crf: want_crf,
                     cap,
                     mb_dirty: job.mb_dirty.clone(),
-                    mb_cols: job.buf.width.div_ceil(16),
+                    mb_cols,
                 });
                 pending += 1;
             }
         }
-        let mut results: Vec<Option<(bool, Vec<u8>)>> = (0..n).map(|_| None).collect();
+        let mut results: Vec<Option<(bool, u8, Vec<u8>)>> = (0..n).map(|_| None).collect();
         for _ in 0..pending {
             if let Ok((i, r)) = done_rx.recv() {
                 results[i] = r;
             }
         }
-        let _ = ret.send((job.idx, job.buf));
+        if let Some(b) = job.buf {
+            let _ = ret.send((job.idx, b));
+        }
         for (y, h, touched) in stripes.iter_mut() {
             if job.paintover_final {
                 *touched = false;
@@ -1260,17 +1541,17 @@ fn encode_loop(
                 *touched = true;
             }
         }
-        let parts: Vec<(usize, bool, Vec<u8>)> = results
+        let parts: Vec<(usize, bool, u8, Vec<u8>)> = results
             .into_iter()
             .enumerate()
-            .filter_map(|(i, r)| r.map(|(k, o)| (i, k, o)))
+            .filter_map(|(i, r)| r.map(|(k, c, o)| (i, k, c, o)))
             .collect();
         if parts.is_empty() {
             continue;
         }
         let enc_us = t0.elapsed().as_micros() as u64;
         let all_key = parts.len() == n && parts.iter().all(|p| p.1);
-        let total: usize = parts.iter().map(|p| p.2.len()).sum();
+        let total: usize = parts.iter().map(|p| p.3.len()).sum();
         hub.stats.encode_us.fetch_add(enc_us, Ordering::Relaxed);
         hub.stats.encoded.fetch_add(1, Ordering::Relaxed);
         hub.stats.bytes.fetch_add(total as u64, Ordering::Relaxed);
@@ -1278,10 +1559,8 @@ fn encode_loop(
             hub.stats.keyframes.fetch_add(1, Ordering::Relaxed);
         }
         frame_id = frame_id.wrapping_add(1);
-        // Server-side pipeline latency (capture -> sent) in 1/10 ms, for client stats.
         let mut pipe = (job.captured_at.elapsed().as_micros() / 100).min(u32::MAX as u128) as u32;
         if job.marker_ms >= 0 {
-            // Debug: wall-clock send time instead of pipeline latency.
             pipe = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -1290,8 +1569,8 @@ fn encode_loop(
         let nparts = parts.len() as u8;
         let msgs: Vec<Bytes> = parts
             .into_iter()
-            .map(|(i, key, mut out)| {
-                // type, flags, frame id, pipe, stripe, stripe count, parts in frame, reserved, y
+            .map(|(i, key, codec_id, mut out)| {
+                // type, flags, frame id, pipe, stripe, stripe count, parts in frame, codec_id, y
                 out[0] = 0x01;
                 out[1] = (key as u8) | if job.paintover { 2 } else { 0 };
                 out[2..6].copy_from_slice(&frame_id.to_be_bytes());
@@ -1299,7 +1578,7 @@ fn encode_loop(
                 out[10] = i as u8;
                 out[11] = n as u8;
                 out[12] = nparts;
-                out[13] = 0;
+                out[13] = codec_id;
                 out[14..16].copy_from_slice(&(stripes[i].0 as u16).to_be_bytes());
                 Bytes::from(out)
             })
@@ -1483,6 +1762,8 @@ mod tests {
                     threads: 1,
                     crf,
                     max_kbps,
+                    codec: crate::encoder::Codec::H264,
+                    backend: crate::encoder::EncoderBackend::X264,
                 })
                 .unwrap(),
                 motion: MotionQuality::default(),

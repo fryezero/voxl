@@ -1,4 +1,5 @@
-//! Thin safe wrapper around libx264 tuned for low-latency desktop streaming.
+//! Video encoder abstraction: Apple VideoToolbox (zero-copy H.264 / HEVC on macOS)
+//! and libx264 (H.264 4:2:0 & High 4:4:4 Predictive on all platforms).
 
 #![allow(
     non_camel_case_types,
@@ -10,8 +11,69 @@ mod ffi {
     include!(concat!(env!("OUT_DIR"), "/x264.rs"));
 }
 
+use crate::convert::Chroma;
 use std::ffi::CString;
 use std::ptr;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Codec {
+    H264,
+    Hevc,
+    H264_444,
+}
+
+impl Codec {
+    /// Stored in reserved byte 13 of the 16-byte video packet header.
+    pub fn wire_id(self) -> u8 {
+        match self {
+            Codec::H264 => 0,
+            Codec::Hevc => 1,
+            Codec::H264_444 => 2,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Codec::H264 => "h264",
+            Codec::Hevc => "hevc",
+            Codec::H264_444 => "h264-444",
+        }
+    }
+
+    pub fn chroma(self) -> Chroma {
+        match self {
+            Codec::H264_444 => Chroma::Yuv444,
+            Codec::H264 | Codec::Hevc => Chroma::Yuv420,
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "h264" | "avc" | "420" => Some(Codec::H264),
+            "hevc" | "h265" => Some(Codec::Hevc),
+            "h264-444" | "444" | "h264_444" => Some(Codec::H264_444),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncoderBackend {
+    Auto,
+    VideoToolbox,
+    X264,
+}
+
+impl EncoderBackend {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(EncoderBackend::Auto),
+            "vt" | "videotoolbox" | "hw" => Some(EncoderBackend::VideoToolbox),
+            "x264" | "sw" | "software" => Some(EncoderBackend::X264),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct EncoderConfig {
@@ -23,18 +85,9 @@ pub struct EncoderConfig {
     pub crf: f32,
     /// VBV cap in kbit/s (0 = uncapped).
     pub max_kbps: u32,
+    pub codec: Codec,
+    pub backend: EncoderBackend,
 }
-
-pub struct Encoder {
-    h: *mut ffi::x264_t,
-    param: ffi::x264_param_t,
-    pic: ffi::x264_picture_t,
-    pts: i64,
-    pub width: u32,
-    pub height: u32,
-}
-
-unsafe impl Send for Encoder {}
 
 pub struct Planes<'a> {
     pub y: &'a [u8],
@@ -44,7 +97,124 @@ pub struct Planes<'a> {
     pub stride_uv: usize,
 }
 
+pub enum Encoder {
+    X264(X264Encoder),
+    #[cfg(target_os = "macos")]
+    Vt(crate::mac::vt::VtEncoder),
+}
+
 impl Encoder {
+    pub fn new(cfg: &EncoderConfig) -> Result<Self, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let want_vt = match cfg.backend {
+                EncoderBackend::VideoToolbox => true,
+                EncoderBackend::Auto => cfg.codec != Codec::H264_444,
+                EncoderBackend::X264 => false,
+            };
+            if want_vt {
+                match crate::mac::vt::VtEncoder::new(cfg) {
+                    Ok(vt) => return Ok(Encoder::Vt(vt)),
+                    Err(e) if cfg.backend == EncoderBackend::Auto => {
+                        log::warn!("VideoToolbox unavailable ({e}); falling back to x264");
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        // x264 only encodes H.264 (4:2:0 or 4:4:4); fall back from HEVC if needed.
+        let mut xcfg = cfg.clone();
+        if xcfg.codec == Codec::Hevc {
+            log::warn!("HEVC requires hardware encoding (VideoToolbox); falling back to H.264");
+            xcfg.codec = Codec::H264;
+        }
+        Ok(Encoder::X264(X264Encoder::new(&xcfg)?))
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        match self {
+            Encoder::X264(_) => "x264",
+            #[cfg(target_os = "macos")]
+            Encoder::Vt(_) => "vt",
+        }
+    }
+
+    pub fn codec(&self) -> Codec {
+        match self {
+            Encoder::X264(e) => e.codec,
+            #[cfg(target_os = "macos")]
+            Encoder::Vt(e) => e.codec(),
+        }
+    }
+
+    pub fn is_hardware(&self) -> bool {
+        match self {
+            Encoder::X264(_) => false,
+            #[cfg(target_os = "macos")]
+            Encoder::Vt(_) => true,
+        }
+    }
+
+    pub fn set_rate(&mut self, crf: f32, max_kbps: u32) {
+        match self {
+            Encoder::X264(e) => e.set_rate(crf, max_kbps),
+            #[cfg(target_os = "macos")]
+            Encoder::Vt(e) => e.set_rate(crf, max_kbps),
+        }
+    }
+
+    pub fn set_rate_buf(&mut self, crf: f32, max_kbps: u32, buf_kbit: u32) {
+        match self {
+            Encoder::X264(e) => e.set_rate_buf(crf, max_kbps, buf_kbit),
+            #[cfg(target_os = "macos")]
+            Encoder::Vt(e) => e.set_rate(crf, max_kbps),
+        }
+    }
+
+    pub fn encode(
+        &mut self,
+        p: &Planes,
+        ts_ms: i64,
+        force_idr: bool,
+        qp: Option<i32>,
+        mb_info: Option<&mut [u8]>,
+        out: &mut Vec<u8>,
+    ) -> Result<Encoded, String> {
+        match self {
+            Encoder::X264(e) => e.encode(p, ts_ms, force_idr, qp, mb_info, out),
+            #[cfg(target_os = "macos")]
+            Encoder::Vt(e) => e.encode_i420(p, ts_ms, force_idr, out),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn encode_pixel_buffer(
+        &mut self,
+        pb: crate::mac::ffi::CVPixelBufferRef,
+        ts_ms: i64,
+        force_idr: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<Encoded, String> {
+        match self {
+            Encoder::Vt(e) => e.encode_pixel_buffer(pb, ts_ms, force_idr, out),
+            Encoder::X264(_) => Err("x264 requires CPU planes".into()),
+        }
+    }
+}
+
+pub struct X264Encoder {
+    h: *mut ffi::x264_t,
+    param: ffi::x264_param_t,
+    pic: ffi::x264_picture_t,
+    pts: i64,
+    codec: Codec,
+    pub width: u32,
+    pub height: u32,
+}
+
+unsafe impl Send for X264Encoder {}
+
+impl X264Encoder {
     pub fn new(cfg: &EncoderConfig) -> Result<Self, String> {
         unsafe {
             let mut param: ffi::x264_param_t = std::mem::zeroed();
@@ -53,9 +223,14 @@ impl Encoder {
             if ffi::x264_param_default_preset(&mut param, preset.as_ptr(), tune.as_ptr()) < 0 {
                 return Err(format!("bad x264 preset {}", cfg.preset));
             }
+            let is_444 = cfg.codec == Codec::H264_444;
             param.i_width = cfg.width as i32;
             param.i_height = cfg.height as i32;
-            param.i_csp = ffi::X264_CSP_I420 as i32;
+            param.i_csp = if is_444 {
+                ffi::X264_CSP_I444 as i32
+            } else {
+                ffi::X264_CSP_I420 as i32
+            };
             param.i_fps_num = cfg.fps;
             param.i_fps_den = 1;
             param.i_timebase_num = 1;
@@ -74,7 +249,6 @@ impl Encoder {
             param.b_repeat_headers = 1;
             param.b_aud = 0;
             param.i_log_level = if std::env::var("VOXL_X264_INFO").as_deref() == Ok("debug") {
-                // Per-frame QP, macroblock types and size.
                 ffi::X264_LOG_DEBUG
             } else if std::env::var("VOXL_X264_INFO").is_ok() {
                 ffi::X264_LOG_INFO
@@ -84,27 +258,21 @@ impl Encoder {
             param.rc.i_rc_method = ffi::X264_RC_CRF as i32;
             param.rc.f_rf_constant = cfg.crf;
             param.rc.i_lookahead = 0;
-            // ultrafast's diamond search only follows motion of a few pixels, so a dragged
-            // window or a fast scroll would be coded as new pixels every frame. UMH finds
-            // those shifts (a third of the bits for a window drag) for about the same CPU.
             param.analyse.i_me_method = ffi::X264_ME_UMH as i32;
             param.analyse.i_me_range = 64;
-            // Per-macroblock "unchanged" hints from X damage let x264 skip analysis.
             param.analyse.b_mb_info = (std::env::var("VOXL_NO_MBINFO").is_err()) as i32;
             param.i_sync_lookahead = 0;
             param.rc.b_mb_tree = 0;
             if cfg.max_kbps > 0 {
                 param.rc.i_vbv_max_bitrate = cfg.max_kbps as i32;
-                // ~1.25 frames of buffer keeps single-frame spikes bounded.
                 param.rc.i_vbv_buffer_size = vbv_buffer_kbit(cfg.max_kbps, cfg.fps) as i32;
             }
-            // sRGB content (BT.709 primaries, sRGB transfer) in BT.601 limited range,
-            // matching libyuv ARGBToI420 and the macOS NV12 capture.
+            // sRGB content (BT.709 primaries, sRGB transfer) in BT.601 limited range.
             param.vui.i_colorprim = 1;
-            param.vui.i_transfer = 13; // IEC 61966-2-1: every capture path delivers sRGB
+            param.vui.i_transfer = 13;
             param.vui.i_colmatrix = 6;
             param.vui.b_fullrange = 0;
-            let profile = c"high";
+            let profile = if is_444 { c"high444" } else { c"high" };
             ffi::x264_param_apply_profile(&mut param, profile.as_ptr());
 
             let h = ffi::x264_encoder_open(&mut param);
@@ -113,20 +281,20 @@ impl Encoder {
             }
             let mut pic: ffi::x264_picture_t = std::mem::zeroed();
             ffi::x264_picture_init(&mut pic);
-            pic.img.i_csp = ffi::X264_CSP_I420 as i32;
+            pic.img.i_csp = param.i_csp;
             pic.img.i_plane = 3;
-            Ok(Encoder {
+            Ok(X264Encoder {
                 h,
                 param,
                 pic,
                 pts: 0,
+                codec: if is_444 { Codec::H264_444 } else { Codec::H264 },
                 width: cfg.width,
                 height: cfg.height,
             })
         }
     }
 
-    /// Reconfigure rate control on the fly (buffer of ~1.25 frames at `max_kbps`).
     pub fn set_rate(&mut self, crf: f32, max_kbps: u32) {
         self.set_rate_buf(
             crf,
@@ -135,7 +303,6 @@ impl Encoder {
         );
     }
 
-    /// Reconfigure rate control with an explicit VBV buffer (kbit).
     pub fn set_rate_buf(&mut self, crf: f32, max_kbps: u32, buf_kbit: u32) {
         unsafe {
             self.param.rc.f_rf_constant = crf;
@@ -147,10 +314,6 @@ impl Encoder {
         }
     }
 
-    /// Encode one picture. `force_idr` requests a keyframe, `qp` (if set) forces the frame QP.
-    /// Appends Annex-B output to `out`.
-    /// `mb_info` (one byte per macroblock, X264_MBINFO_CONSTANT for unchanged ones) lets
-    /// x264 skip analysis of static areas; it is consumed before this returns.
     pub fn encode(
         &mut self,
         p: &Planes,
@@ -175,7 +338,6 @@ impl Encoder {
             self.pic.i_qpplus1 = qp.map(|q| q + 1).unwrap_or(0);
             self.pic.prop.mb_info = mb_info.map(|m| m.as_mut_ptr()).unwrap_or(ptr::null_mut());
             self.pic.prop.mb_info_free = None;
-            // Strictly increasing pts even if the wall clock stalls.
             self.pts = ts_ms.max(self.pts + 1);
             self.pic.i_pts = self.pts;
             let mut nals: *mut ffi::x264_nal_t = ptr::null_mut();
@@ -187,23 +349,11 @@ impl Encoder {
                 return Err("x264_encoder_encode failed".into());
             }
             if size > 0 && !nals.is_null() {
-                // NAL payloads are contiguous in memory.
                 let first = &*nals;
                 out.extend_from_slice(std::slice::from_raw_parts(first.p_payload, size as usize));
             }
-            if std::env::var("VOXL_DEBUG_MARKER").is_ok() {
-                log::info!(
-                    "x264 out {} bytes, delayed {}, pts in {} out {}",
-                    size,
-                    ffi::x264_encoder_delayed_frames(self.h),
-                    self.pts,
-                    pic_out.i_pts
-                );
-            }
             Ok(Encoded {
                 keyframe: pic_out.b_keyframe != 0,
-                // Undocumented as an output, but x264 has filled it in for years and
-                // FFmpeg's libx264 wrapper reads it the same way.
                 qp: (pic_out.i_qpplus1 > 0).then(|| (pic_out.i_qpplus1 - 1) as f32),
                 crf_avg: pic_out.prop.f_crf_avg as f32,
             })
@@ -211,25 +361,17 @@ impl Encoder {
     }
 }
 
-/// A VBV buffer of 1.25 frames at `max_kbps`, rounded up: x264 treats a buffer under
-/// 1.1 frames as a single-frame VBV, which may lower rows of a frame below its starting
-/// QP (video.rs's MotionQuality relies on it not doing that).
 fn vbv_buffer_kbit(max_kbps: u32, fps: u32) -> u32 {
     (max_kbps * 5).div_ceil(4 * fps.max(1))
 }
 
-/// What x264 made of one picture.
 pub struct Encoded {
     pub keyframe: bool,
-    /// The QP x264 started the frame at, rounded (None if x264 didn't say). VBV may
-    /// have raised rows of the frame above it; x264 doesn't report the average.
     pub qp: Option<f32>,
-    /// x264's "average effective CRF": the CRF the frame was encoded with plus what VBV
-    /// added to its average QP, before the frame and within it.
     pub crf_avg: f32,
 }
 
-impl Drop for Encoder {
+impl Drop for X264Encoder {
     fn drop(&mut self) {
         unsafe { ffi::x264_encoder_close(self.h) }
     }
@@ -239,85 +381,35 @@ impl Drop for Encoder {
 mod bench {
     use super::*;
 
-    /// cargo test --release encode_cost -- --ignored --nocapture
     #[test]
-    #[ignore]
-    fn encode_cost() {
-        let (w, h) = (2560usize, 1600usize);
-        let mbs = (w / 16) * (h / 16);
-        let threads: u32 = std::env::var("T")
-            .ok()
-            .and_then(|t| t.parse().ok())
-            .unwrap_or(1);
-        #[cfg(unix)]
-        let cpu = || unsafe {
-            let mut r: libc::rusage = std::mem::zeroed();
-            libc::getrusage(libc::RUSAGE_SELF, &mut r);
-            (r.ru_utime.tv_sec + r.ru_stime.tv_sec) as f64 * 1e3
-                + (r.ru_utime.tv_usec + r.ru_stime.tv_usec) as f64 / 1e3
+    fn encodes_h264_444_keyframe() {
+        let cfg = EncoderConfig {
+            width: 320,
+            height: 240,
+            fps: 60,
+            preset: "ultrafast".into(),
+            threads: 1,
+            crf: 18.0,
+            max_kbps: 10000,
+            codec: Codec::H264_444,
+            backend: EncoderBackend::X264,
         };
-        // Process CPU time isn't wired up on Windows; wall times still print.
-        #[cfg(windows)]
-        let cpu = || 0.0;
-        for (label, hint) in [("no hints", false), ("hints", true)] {
-            let mut enc = Encoder::new(&EncoderConfig {
-                width: w as u32,
-                height: h as u32,
-                fps: 60,
-                preset: "ultrafast".into(),
-                threads,
-                crf: 24.0,
-                max_kbps: 30000,
-            })
-            .unwrap();
-            let mut y = vec![0u8; w * h];
-            let (u, v) = (vec![128u8; w * h / 4], vec![128u8; w * h / 4]);
-            for (i, p) in y.iter_mut().enumerate() {
-                *p = ((i % w) ^ (i / w)) as u8;
-            }
-            let mut out = Vec::new();
-            let mut total = std::time::Duration::ZERO;
-            let mut cpu_ms = 0.0;
-            for f in 0..120 {
-                // A 640x360 region changes every frame; the rest stays still.
-                for row in 0..360 {
-                    for x in 0..640 {
-                        y[row * w + x] = (x + row + f * 7) as u8;
-                    }
-                }
-                let mut info: Vec<u8> = (0..mbs)
-                    .map(|i| ((i % (w / 16)) >= 40 || (i / (w / 16)) >= 23) as u8)
-                    .collect();
-                let planes = Planes {
-                    y: &y,
-                    u: &u,
-                    v: &v,
-                    stride_y: w,
-                    stride_uv: w / 2,
-                };
-                out.clear();
-                let t = std::time::Instant::now();
-                let c0 = cpu();
-                enc.encode(
-                    &planes,
-                    f as i64 * 16,
-                    f == 0,
-                    None,
-                    if hint { Some(&mut info) } else { None },
-                    &mut out,
-                )
-                .unwrap();
-                if f >= 20 {
-                    total += t.elapsed();
-                    cpu_ms += cpu() - c0;
-                }
-            }
-            println!(
-                "{threads}t {label}: {:.2} ms/frame wall, {:.2} ms CPU, {} bytes last",
-                total.as_secs_f64() * 1000.0 / 100.0,
-                cpu_ms / 100.0,
-                out.len()
-            );
-        }
+        let mut enc = Encoder::new(&cfg).expect("x264 444");
+        assert_eq!(enc.codec(), Codec::H264_444);
+        assert_eq!(enc.backend_name(), "x264");
+        let y = vec![80u8; 320 * 240];
+        let u = vec![128u8; 320 * 240];
+        let v = vec![128u8; 320 * 240];
+        let planes = Planes {
+            y: &y,
+            u: &u,
+            v: &v,
+            stride_y: 320,
+            stride_uv: 320,
+        };
+        let mut out = Vec::new();
+        let res = enc.encode(&planes, 1, true, None, None, &mut out).unwrap();
+        assert!(res.keyframe);
+        assert!(out.starts_with(&[0, 0, 0, 1]));
     }
 }

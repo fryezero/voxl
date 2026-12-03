@@ -214,6 +214,8 @@ extern "C" {
     pub fn CVPixelBufferRelease(pb: CVPixelBufferRef);
     pub fn CVPixelBufferLockBaseAddress(pb: CVPixelBufferRef, flags: u64) -> i32;
     pub fn CVPixelBufferUnlockBaseAddress(pb: CVPixelBufferRef, flags: u64) -> i32;
+    pub fn CVPixelBufferGetBaseAddress(pb: CVPixelBufferRef) -> *const u8;
+    pub fn CVPixelBufferGetBytesPerRow(pb: CVPixelBufferRef) -> usize;
     pub fn CVPixelBufferGetBaseAddressOfPlane(pb: CVPixelBufferRef, plane: usize) -> *const u8;
     pub fn CVPixelBufferGetBytesPerRowOfPlane(pb: CVPixelBufferRef, plane: usize) -> usize;
     pub fn CVPixelBufferGetWidth(pb: CVPixelBufferRef) -> usize;
@@ -223,6 +225,8 @@ extern "C" {
 pub const kCVPixelBufferLock_ReadOnly: u64 = 1;
 /// '420v': NV12, video range.
 pub const kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange: u32 = 0x3432_3076;
+/// 'BGRA': 32-bit BGRA (used for 4:4:4 capture).
+pub const kCVPixelFormatType_32BGRA: u32 = 0x4247_5241;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

@@ -47,12 +47,21 @@ async function toPng(file: File): Promise<ArrayBuffer> {
 	return (await c.convertToBlob({ type: 'image/png' })).arrayBuffer();
 }
 
+export type ModSwapMode = 'auto' | 'on' | 'off';
+
+const SWAP_KEY = 'voxl-swap-mod';
+
 export function setupKeyboard(
 	app: App,
 	clipboard: Clipboard,
 	onInteract: () => void
 ) {
 	const { kbd, surface, send, isMac } = app;
+	let swapMode: ModSwapMode = 'auto';
+	try {
+		const saved = localStorage.getItem(SWAP_KEY);
+		if (saved === 'auto' || saved === 'on' || saved === 'off') swapMode = saved;
+	} catch {}
 	const XK_CONTROL_L = 0xffe3,
 		XK_CONTROL_R = 0xffe4,
 		XK_SUPER_L = 0xffeb,
@@ -64,9 +73,9 @@ export function setupKeyboard(
 		AltRight: 0xffea,
 		NumpadEnter: 0xff0d,
 	};
-	// The shortcut key is Command on a Mac and Control elsewhere. Linux desktops get
-	// Control for a Mac viewer's Command; a Mac desktop gets Command for another
-	// viewer's Control (and Control for its Windows/Super key).
+	// The shortcut key is Command on a Mac and Control elsewhere. In 'auto' mode, Linux
+	// desktops get Control for a Mac viewer's Command and a Mac desktop gets Command for
+	// another viewer's Control; 'on' always swaps Ctrl<->Cmd; 'off' sends raw keys.
 	function modifierKeysym(code: string): number | undefined {
 		const isCtrl = code.startsWith('Control');
 		const isMeta = code.startsWith('Meta') || code.startsWith('OS');
@@ -74,6 +83,8 @@ export function setupKeyboard(
 		const right = code.endsWith('Right');
 		const ctrl = right ? XK_CONTROL_R : XK_CONTROL_L;
 		const sup = right ? XK_SUPER_R : XK_SUPER_L;
+		if (swapMode === 'on') return isCtrl ? sup : ctrl;
+		if (swapMode === 'off') return isCtrl ? ctrl : sup;
 		if (app.remoteMac) return isMac === isCtrl ? ctrl : sup;
 		if (isMac && code.startsWith('Meta')) return ctrl;
 		return isCtrl ? ctrl : sup;
@@ -214,9 +225,22 @@ export function setupKeyboard(
 			tap(XK_RETURN);
 		kbd.value = '';
 	});
+	function setSwapMode(mode: ModSwapMode) {
+		swapMode = mode;
+		try {
+			localStorage.setItem(SWAP_KEY, mode);
+		} catch {}
+	}
+
+	function sendCombo(keysyms: number[]) {
+		onInteract();
+		for (const ks of keysyms) send(cmd.key(ks, true));
+		for (let i = keysyms.length - 1; i >= 0; i--) send(cmd.key(keysyms[i], false));
+	}
+
 	window.addEventListener('blur', releaseAll);
 	surface.addEventListener('focus', () => kbd.focus({ preventScroll: true }));
 	if (!app.inIframe) kbd.focus({ preventScroll: true });
 
-	return { releaseAll };
+	return { releaseAll, setSwapMode, getSwapMode: () => swapMode, sendCombo };
 }

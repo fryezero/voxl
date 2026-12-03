@@ -176,6 +176,7 @@ pub fn spawn(_device: String, bitrate: i32, hub: Arc<Hub>) {
                     }
                 };
                 // Audio rides on a display stream; keep its video as small and rare as possible.
+                super::ensure_active_display(None);
                 let s = stream::start(
                     super::display(),
                     "audio",

@@ -797,6 +797,155 @@
 				line-height: 20px;
 				letter-spacing: -0.1px;
 			}
+
+			/* Settings popover & quick shortcut strip */
+			#settings-wrap {
+				position: relative;
+				display: flex;
+			}
+			#settings-menu[hidden],
+			#shortcut-bar[hidden] {
+				display: none !important;
+			}
+			#settings-menu {
+				position: absolute;
+				top: calc(100% + 8px);
+				right: 0;
+				width: 264px;
+				box-sizing: border-box;
+				padding: 10px;
+				display: flex;
+				flex-direction: column;
+				gap: 10px;
+				background: color-mix(in srgb, var(--surface-raised) 96%, transparent);
+				border: 1px solid var(--border-default);
+				border-radius: 14px;
+				box-shadow: 0 18px 40px rgba(0, 0, 0, 0.45);
+				backdrop-filter: blur(28px);
+				-webkit-backdrop-filter: blur(28px);
+				color: var(--text-default);
+				font: 500 12px/16px var(--font);
+				transform-origin: top right;
+				animation: menu-in 0.14s cubic-bezier(0.23, 1, 0.32, 1);
+			}
+			#tools.touch #settings-menu {
+				top: auto;
+				bottom: calc(100% + 8px);
+				transform-origin: bottom right;
+				animation-name: menu-in-up;
+			}
+			.s-row {
+				display: flex;
+				flex-direction: column;
+				gap: 5px;
+			}
+			.s-row.inline {
+				flex-direction: row;
+				align-items: center;
+				justify-content: space-between;
+				gap: 8px;
+			}
+			.s-label {
+				color: var(--text-weak);
+				font-size: 11px;
+				font-weight: 600;
+				letter-spacing: 0.02em;
+				text-transform: uppercase;
+			}
+			.s-seg {
+				display: grid;
+				grid-auto-flow: column;
+				grid-auto-columns: 1fr;
+				gap: 2px;
+				padding: 2px;
+				background: #ffffff0c;
+				border-radius: 8px;
+			}
+			.s-seg button {
+				height: 24px;
+				border: 0;
+				border-radius: 6px;
+				background: transparent;
+				color: var(--text-weak);
+				font: 520 11.5px/14px var(--font);
+				cursor: pointer;
+				padding: 0 4px;
+				white-space: nowrap;
+				transition: background-color 0.12s, color 0.12s;
+			}
+			.s-seg button:hover:not(:disabled) {
+				background: var(--state-hover);
+				color: var(--text-strong);
+			}
+			.s-seg button.on {
+				background: var(--accent);
+				color: #fff;
+			}
+			.s-seg button:disabled {
+				opacity: 0.35;
+				cursor: not-allowed;
+			}
+			.s-toggle {
+				display: inline-flex;
+				align-items: center;
+				gap: 6px;
+				cursor: pointer;
+				user-select: none;
+				color: var(--text-default);
+				font-size: 12px;
+			}
+			.s-toggle input {
+				accent-color: var(--accent);
+				cursor: pointer;
+			}
+			.s-audio {
+				display: flex;
+				align-items: center;
+				gap: 8px;
+			}
+			.s-audio input[type='range'] {
+				flex: 1;
+				accent-color: var(--accent);
+				cursor: pointer;
+			}
+			.s-div {
+				height: 1px;
+				background: var(--border-default);
+				margin: 0 -2px;
+			}
+			#shortcut-bar {
+				position: fixed;
+				left: 50%;
+				bottom: max(12px, env(safe-area-inset-bottom, 0px));
+				transform: translateX(-50%);
+				z-index: 3;
+				display: flex;
+				gap: 4px;
+				padding: 4px;
+				background: color-mix(in srgb, var(--surface-raised) 90%, transparent);
+				border: 1px solid var(--border-default);
+				border-radius: 12px;
+				backdrop-filter: blur(24px);
+				-webkit-backdrop-filter: blur(24px);
+				box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+			}
+			#shortcut-bar button {
+				height: 28px;
+				padding: 0 9px;
+				border: 0;
+				border-radius: 8px;
+				background: var(--fill-tertiary);
+				color: var(--text-strong);
+				font: 540 12px/14px var(--font);
+				cursor: pointer;
+				white-space: nowrap;
+			}
+			#shortcut-bar button:hover {
+				background: var(--fill-tertiary-hover);
+			}
+			#shortcut-bar button:active {
+				background: var(--fill-tertiary-pressed);
+			}
 		</style>
 	</head>
 	<body>
@@ -931,6 +1080,91 @@
 						stroke-linejoin="round" />
 				</svg>
 			</button>
+			<div id="settings-wrap">
+				<button
+					id="settings-btn"
+					class="ib"
+					type="button"
+					title="Stream & input settings"
+					aria-label="Settings"
+					aria-expanded="false"
+					aria-controls="settings-menu">
+					<svg class="i" viewBox="0 0 24 24" fill="none">
+						<circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="2" />
+						<path
+							d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"
+							stroke="currentColor"
+							stroke-width="1.8"
+							stroke-linecap="round"
+							stroke-linejoin="round" />
+					</svg>
+				</button>
+				<div id="settings-menu" role="dialog" aria-label="Settings" hidden>
+					<div class="s-row">
+						<span class="s-label">Quality Preset</span>
+						<div class="s-seg" id="set-preset">
+							<button type="button" data-val="crisp">Crisp</button>
+							<button type="button" data-val="balanced" class="on">Balanced</button>
+							<button type="button" data-val="smooth">Smooth</button>
+							<button type="button" data-val="low">Low BW</button>
+						</div>
+					</div>
+					<div class="s-row">
+						<span class="s-label">Video Codec</span>
+						<div class="s-seg" id="set-codec">
+							<button type="button" data-val="h264" class="on">H.264</button>
+							<button type="button" data-val="hevc">HEVC</button>
+							<button type="button" data-val="h264-444">4:4:4</button>
+						</div>
+					</div>
+					<div class="s-row">
+						<span class="s-label">Max Frame Rate</span>
+						<div class="s-seg" id="set-fps">
+							<button type="button" data-val="30">30 fps</button>
+							<button type="button" data-val="60" class="on">60 fps</button>
+							<button type="button" data-val="120">120 fps</button>
+						</div>
+					</div>
+					<div class="s-div"></div>
+					<div class="s-row">
+						<span class="s-label">Swap Ctrl / Cmd</span>
+						<div class="s-seg" id="set-swap">
+							<button type="button" data-val="auto" class="on">Auto</button>
+							<button type="button" data-val="on">Swap</button>
+							<button type="button" data-val="off">Raw</button>
+						</div>
+					</div>
+					<div class="s-row" id="set-audio-row">
+						<span class="s-label">Desktop Audio</span>
+						<div class="s-audio">
+							<button id="set-mute" class="ib sm" type="button" title="Mute / Unmute">
+								<svg class="i" viewBox="0 0 24 24" fill="none">
+									<path
+										d="M11 5L6 9H2V15H6L11 19V5Z"
+										stroke="currentColor"
+										stroke-width="2"
+										stroke-linejoin="round" />
+									<path
+										id="mute-waves"
+										d="M15.5 8.5C16.8 9.8 16.8 14.2 15.5 15.5M18.5 6C21 8.5 21 15.5 18.5 18"
+										stroke="currentColor"
+										stroke-width="2"
+										stroke-linecap="round" />
+								</svg>
+							</button>
+							<input id="set-vol" type="range" min="0" max="100" value="100" aria-label="Volume" />
+						</div>
+					</div>
+					<div class="s-div"></div>
+					<div class="s-row inline">
+						<label class="s-toggle"><input id="set-sharp" type="checkbox" />Text Sharpening (CAS)</label>
+					</div>
+					<div class="s-row inline">
+						<label class="s-toggle"><input id="set-stats" type="checkbox" />Stats Overlay</label>
+						<label class="s-toggle"><input id="set-shortcuts" type="checkbox" />Shortcuts</label>
+					</div>
+				</div>
+			</div>
 			<button
 				id="fs-btn"
 				class="ib"
@@ -1067,6 +1301,15 @@
 					><b>Drop to upload</b><span>to <span id="drop-dir"></span></span>
 				</div>
 			</div>
+		</div>
+		<div id="shortcut-bar" hidden>
+			<button type="button" data-combo="esc">Esc</button>
+			<button type="button" data-combo="tab">Tab</button>
+			<button type="button" data-combo="cmd-space">⌘ Space</button>
+			<button type="button" data-combo="cmd-tab">⌘ Tab</button>
+			<button type="button" data-combo="cmd-c">⌘ C</button>
+			<button type="button" data-combo="cmd-v">⌘ V</button>
+			<button type="button" data-combo="ctrl-c">⌃ C</button>
 		</div>
 		<div id="drop-toast" role="status" hidden></div>
 		<div id="status">Connecting…</div>

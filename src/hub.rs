@@ -3,10 +3,56 @@
 use bytes::Bytes;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
+
+/// Live-adjustable stream settings requested by a client toolbar.
+#[derive(Clone, Debug, Default)]
+pub struct StreamConfigPatch {
+    pub codec: Option<crate::encoder::Codec>,
+    pub fps: Option<u32>,
+    pub crf: Option<f32>,
+    pub max_kbps: Option<u32>,
+    pub preset_name: Option<String>,
+}
+
+/// Active encoder/stream metadata reported in `hello`, `/stats`, and the macOS menu bar.
+#[derive(Clone, Debug)]
+pub struct EncoderInfo {
+    pub backend: String,
+    pub codec: String,
+    pub fps: u32,
+    pub max_kbps: u32,
+    pub crf: f32,
+    pub preset: String,
+}
+
+impl Default for EncoderInfo {
+    fn default() -> Self {
+        EncoderInfo {
+            backend: "x264".into(),
+            codec: "h264".into(),
+            fps: 60,
+            max_kbps: 30000,
+            crf: 24.0,
+            preset: "balanced".into(),
+        }
+    }
+}
+
+/// RAII guard keeping on-demand capture awake while `/wait` is running.
+pub struct WaitGuard {
+    hub: Arc<Hub>,
+}
+
+impl Drop for WaitGuard {
+    fn drop(&mut self) {
+        self.hub.wait_active.fetch_sub(1, Ordering::Relaxed);
+        self.hub.wake();
+    }
+}
 
 pub enum Out {
     Bin(Bytes),
@@ -265,6 +311,16 @@ pub struct Hub {
     pub snapshots: Mutex<Vec<tokio::sync::oneshot::Sender<Arc<crate::record::Snapshot>>>>,
     /// When each part of the screen last changed (`/wait`).
     pub activity: crate::wait::Activity,
+    /// Pending live stream configuration change requested from the client toolbar.
+    pub config_req: Mutex<Option<StreamConfigPatch>>,
+    /// Active encoder/codec/rate info exposed in `hello`, `/stats`, and the menu bar.
+    pub encoder_info: Mutex<EncoderInfo>,
+    /// True while ScreenCaptureKit / capturer is running (false when on-demand idle).
+    pub capture_active: AtomicBool,
+    /// User-toggled pause (macOS menu bar): drops capture and rejects frames until resumed.
+    pub paused: AtomicBool,
+    /// Active `/wait` requests keeping on-demand capture awake.
+    pub wait_active: AtomicUsize,
 }
 
 impl Hub {
@@ -290,7 +346,54 @@ impl Hub {
             hello_extra: Mutex::new(serde_json::Map::new()),
             snapshots: Mutex::new(Vec::new()),
             activity: Default::default(),
+            config_req: Mutex::new(None),
+            encoder_info: Mutex::new(EncoderInfo::default()),
+            capture_active: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+            wait_active: AtomicUsize::new(0),
         })
+    }
+
+    pub fn enter_wait(self: &Arc<Self>) -> WaitGuard {
+        self.wait_active.fetch_add(1, Ordering::Relaxed);
+        self.wake();
+        WaitGuard { hub: self.clone() }
+    }
+
+    pub fn has_demand(&self) -> bool {
+        if self.paused.load(Ordering::Relaxed) {
+            return false;
+        }
+        !self.video_clients().is_empty()
+            || !self.snapshots.lock().is_empty()
+            || self.wait_active.load(Ordering::Relaxed) > 0
+    }
+
+    #[allow(dead_code)]
+    pub fn client_count(&self) -> usize {
+        self.clients.lock().len()
+    }
+
+    pub fn request_config(&self, patch: StreamConfigPatch) {
+        let mut req = self.config_req.lock();
+        let entry = req.get_or_insert_with(StreamConfigPatch::default);
+        if patch.codec.is_some() {
+            entry.codec = patch.codec;
+        }
+        if patch.fps.is_some() {
+            entry.fps = patch.fps;
+        }
+        if patch.crf.is_some() {
+            entry.crf = patch.crf;
+        }
+        if patch.max_kbps.is_some() {
+            entry.max_kbps = patch.max_kbps;
+        }
+        if patch.preset_name.is_some() {
+            entry.preset_name = patch.preset_name;
+        }
+        drop(req);
+        self.wake();
     }
 
     pub fn wake(&self) {
@@ -343,10 +446,26 @@ impl Hub {
     /// The `hello` message: current geometry plus the server's settings.
     pub fn hello(&self) -> String {
         let mut m = self.hello_extra.lock().clone();
+        let info = self.encoder_info.lock().clone();
         m.insert("t".into(), "hello".into());
         m.insert("w".into(), self.width.load(Ordering::Relaxed).into());
         m.insert("h".into(), self.height.load(Ordering::Relaxed).into());
         m.insert("stripes".into(), serde_json::json!(*self.stripes.lock()));
+        m.insert(
+            "encoder".into(),
+            serde_json::json!({
+                "backend": info.backend,
+                "codec": info.codec,
+                "fps": info.fps,
+                "maxKbps": info.max_kbps,
+                "crf": info.crf,
+                "preset": info.preset,
+            }),
+        );
+        m.insert(
+            "paused".into(),
+            self.paused.load(Ordering::Relaxed).into(),
+        );
         serde_json::Value::Object(m).to_string()
     }
 

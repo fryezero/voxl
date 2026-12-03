@@ -87,6 +87,8 @@ hyper-util = { version = "0.1", features = [
 	"http1",
 	"http2",
 ] }
+# Optional WebTransport (HTTP/3 QUIC) transport for lossy-network resilience.
+wtransport = "0.7"
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31", features = ["fs", "poll", "time"] }

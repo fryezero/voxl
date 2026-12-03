@@ -19,6 +19,8 @@ Server:
                                 and kept (VOXL_TLS_DIR, else %LOCALAPPDATA%\\voxl or
                                 ~/.config/voxl)
   --tls-cert, --tls-key         serve HTTPS with this PEM certificate chain and key
+  --webtransport                enable HTTP/3 QUIC WebTransport (default false)
+  --webtransport-port           UDP port for WebTransport (default port + 1)
 
 Login:
   --enable-basic-auth           ask for a password (default true)
@@ -28,6 +30,9 @@ Login:
                                 (default: any)
 
 Video:
+  --codec                       h264, hevc, or h264-444 (default h264)
+  --encoder                     auto, videotoolbox, or x264 (default auto)
+  --on-demand                   suspend capture when idle (default: true on macOS)
   --framerate                   max frames per second (default 60)
   --crf                         base quality (default 24)
   --max-kbps, --min-kbps        adaptive bitrate ceiling and floor
@@ -89,6 +94,7 @@ Desktop (this Mac's screen):
   --show-cursor                 include the host cursor in the video stream
                                 (default: true with --read-only, else false)
   --scroll-px-per-notch         pixels one wheel notch scrolls (default 180)
+  --no-menubar                  disable the macOS menu bar icon (default false)
 ";
 
 #[cfg(windows)]
@@ -110,6 +116,7 @@ Desktop (this PC's screen):
                                 display's scaling)
   --read-only                   viewers only watch (default false)
   --scroll-px-per-notch         pixels one wheel notch scrolls (default 180)
+  --no-menubar                  disable the macOS menu bar icon (default false)
 ";
 
 const FILES: &str = "

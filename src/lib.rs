@@ -34,6 +34,7 @@ mod server;
 mod tls;
 mod video;
 mod wait;
+mod wt;
 #[cfg(windows)]
 mod win;
 #[cfg(target_os = "linux")]
@@ -109,11 +110,17 @@ pub fn run(args: impl IntoIterator<Item = String>) {
         .build()
         .expect("tokio runtime");
     // AppKit and the keyboard layout APIs want the main thread, so on macOS it runs the
-    // main dispatch queue and the server runs beside it.
+    // AppKit accessory runloop (driving both the menu bar and main dispatch queue) unless
+    // `--no-menubar` is passed.
     #[cfg(target_os = "macos")]
     {
+        let menubar = !truthy(a.get("no-menubar"), false);
         std::thread::spawn(move || rt.block_on(serve(a)));
-        dispatch2::dispatch_main();
+        if menubar {
+            mac::menubar::run_app_loop();
+        } else {
+            dispatch2::dispatch_main();
+        }
     }
     #[cfg(not(target_os = "macos"))]
     rt.block_on(serve(a));
@@ -146,6 +153,15 @@ async fn serve(a: HashMap<String, String>) {
     let ncpu = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4) as u32;
+    let codec = a
+        .get("codec")
+        .and_then(|s| encoder::Codec::parse(s))
+        .unwrap_or(encoder::Codec::H264);
+    let encoder_backend = a
+        .get("encoder")
+        .and_then(|s| encoder::EncoderBackend::parse(s))
+        .unwrap_or(encoder::EncoderBackend::Auto);
+    let on_demand = truthy(a.get("on-demand"), cfg!(target_os = "macos"));
     let vcfg = video::VideoConfig {
         display: display.clone(),
         #[cfg(target_os = "macos")]
@@ -155,6 +171,10 @@ async fn serve(a: HashMap<String, String>) {
             .get("preset")
             .cloned()
             .unwrap_or_else(|| "ultrafast".into()),
+        preset_name: "balanced".into(),
+        codec,
+        encoder_backend,
+        on_demand,
         // Four sliced threads: lower latency than one, and x264's slicing overhead grows
         // with thread count, so more threads only add CPU (measured on 2560x1600).
         threads: a
@@ -384,19 +404,8 @@ async fn serve(a: HashMap<String, String>) {
     // --enable-basic-auth=false.
     let login =
         login::Login::from_args(&a).map(|(l, generated)| (std::sync::Arc::new(l), generated));
-    let mut app = server::router(state);
-    if let Some((l, _)) = &login {
-        app = app.layer(axum::middleware::from_fn_with_state(
-            l.clone(),
-            login::check,
-        ));
-    }
-    // Added last, so it runs first: a request for the wrong host or from another site's
-    // page is turned away before the login is asked for.
-    let app = app.layer(axum::middleware::from_fn_with_state(access, access::check));
-    // HTTPS (see tls.rs). A self-signed certificate names this machine, the bound address
-    // and the --allowed-hosts names.
-    let tls = {
+    // HTTPS (see tls.rs) and optional WebTransport (HTTP/3 QUIC, see wt.rs).
+    let cert_names = {
         let mut names = vec!["localhost".to_string(), "127.0.0.1".into(), "::1".into()];
         for v in ["COMPUTERNAME", "HOSTNAME"] {
             if let Ok(h) = std::env::var(v) {
@@ -420,8 +429,45 @@ async fn serve(a: HashMap<String, String>) {
         }
         names.sort();
         names.dedup();
-        tls::from_args(&a, names)
+        names
     };
+    let wt_enabled =
+        truthy(a.get("webtransport"), false) || a.contains_key("webtransport-port");
+    if wt_enabled {
+        let wt_port: u16 = a
+            .get("webtransport-port")
+            .and_then(|p| p.parse().ok())
+            .unwrap_or_else(|| port.saturating_add(1));
+        match wt::spawn(
+            &addr,
+            wt_port,
+            cert_names.clone(),
+            state.clone(),
+            login.as_ref().map(|(l, _)| l.clone()),
+        ) {
+            Ok(info) => {
+                hub.hello_extra.lock().insert(
+                    "webtransport".into(),
+                    serde_json::json!({
+                        "port": info.port,
+                        "certHash": info.cert_hash_b64,
+                    }),
+                );
+            }
+            Err(e) => log::warn!("WebTransport disabled: {e}"),
+        }
+    }
+    let mut app = server::router(state);
+    if let Some((l, _)) = &login {
+        app = app.layer(axum::middleware::from_fn_with_state(
+            l.clone(),
+            login::check,
+        ));
+    }
+    // Added last, so it runs first: a request for the wrong host or from another site's
+    // page is turned away before the login is asked for.
+    let app = app.layer(axum::middleware::from_fn_with_state(access, access::check));
+    let tls = tls::from_args(&a, cert_names);
     let scheme = if tls.is_some() { "https" } else { "http" };
     let listener = tokio::net::TcpListener::bind((addr.as_str(), port))
         .await
@@ -433,6 +479,24 @@ async fn serve(a: HashMap<String, String>) {
         a if a.contains(':') => format!("{scheme}://[{a}]:{port}/"),
         a => format!("{scheme}://{a}:{port}/"),
     };
+    #[cfg(target_os = "macos")]
+    if !truthy(a.get("no-menubar"), false) {
+        let public_url = a
+            .get("allowed-hosts")
+            .and_then(|s| {
+                s.split(',')
+                    .map(str::trim)
+                    .find(|h| !h.is_empty() && *h != "*" && !h.starts_with('.'))
+            })
+            .map(|h| format!("https://{h}/"));
+        mac::menubar::install(
+            hub.clone(),
+            mac::menubar::MenuConfig {
+                public_url,
+                local_url: page.clone(),
+            },
+        );
+    }
     match &login {
         Some((l, true)) => log::info!(
             "open {page}?token={} to sign in (the password is {0}; choose one with --basic-auth-password or VOXL_PASSWORD)",
