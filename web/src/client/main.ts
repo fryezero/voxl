@@ -16,7 +16,7 @@ import { setupToolbar } from './toolbar';
 import { createVideo } from './video';
 import { createZoom } from './zoom';
 
-const READ_ONLY_COMMANDS = new Set(['a', 'v', 'au', 'kf', 'po']);
+const READ_ONLY_COMMANDS = new Set(['a', 'v', 'au', 'kf', 'po', 'cap']);
 
 function blocksInput(app: App, command: string): boolean {
 	return (
@@ -208,11 +208,12 @@ function main() {
 					const encTag = encInfo
 						? `${encInfo.codec} (${encInfo.backend})`
 						: '';
+					const decTag = m.hwDecode ? 'HW' : 'SW';
 					const renderTag = m.renderer.toUpperCase();
 					const txTag = m.transport.toUpperCase();
 					statsEl.textContent =
 						`${m.fps.toFixed(1)} fps  ${(m.kbps / 1000).toFixed(2)} Mbps  ${renderTag} · ${txTag}\n` +
-						`decode ${m.decodeMs.toFixed(1)} ms  server ${m.pipeMs.toFixed(1)} ms  q=${m.queue}\n` +
+						`decode ${m.decodeMs.toFixed(1)} ms (${decTag})  server ${m.pipeMs.toFixed(1)} ms  q=${m.queue}\n` +
 						`${encTag}  ${m.codec || ''}`.trim();
 				}
 				break;

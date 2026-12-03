@@ -153,9 +153,14 @@ async fn serve(a: HashMap<String, String>) {
     let ncpu = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4) as u32;
-    let codec = a
-        .get("codec")
-        .and_then(|s| encoder::Codec::parse(s))
+    let codec_arg = a.get("codec").map(|s| s.trim().to_ascii_lowercase());
+    let auto_codec = match codec_arg.as_deref() {
+        None | Some("auto") => cfg!(target_os = "macos"),
+        _ => false,
+    };
+    let codec = codec_arg
+        .as_deref()
+        .and_then(encoder::Codec::parse)
         .unwrap_or(encoder::Codec::H264);
     let encoder_backend = a
         .get("encoder")
@@ -173,6 +178,7 @@ async fn serve(a: HashMap<String, String>) {
             .unwrap_or_else(|| "ultrafast".into()),
         preset_name: "balanced".into(),
         codec,
+        auto_codec,
         encoder_backend,
         on_demand,
         // Four sliced threads: lower latency than one, and x264's slicing overhead grows

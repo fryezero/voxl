@@ -1,6 +1,7 @@
 // Owns the WebSocket + optional WebTransport (HTTP/3 QUIC) connection, decodes H.264 /
-// HEVC / H.264 4:4:4 with WebCodecs, and paints decoded VideoFrames straight onto a
-// WebGL2 OffscreenCanvas (with optional Contrast Adaptive Sharpening) or 2D fallback.
+// HEVC / H.264 4:4:4 with WebCodecs (`prefer-hardware` for Intel Quick Sync / Apple /
+// NVIDIA / AMD), and presents decoded VideoFrames via WebGPU `importExternalTexture`
+// (zero-copy + CAS text sharpening), falling back to WebGL2 and then 2D OffscreenCanvas.
 import {
 	Bin,
 	cmd,
@@ -15,25 +16,36 @@ import type {
 	Stats,
 	Stripe,
 	StripeFrame,
+	SupportedCodecs,
 	ToWorker,
 	WebTransportConfig,
 } from './protocol';
 
 declare const self: DedicatedWorkerGlobalScope;
 
+const searchParams = new URLSearchParams(self.location.search);
 const noDraw = /nodraw/.test(self.location.search);
+const forceWebGL = searchParams.get('renderer') === 'webgl2';
 let presentToMain = false;
 let ws: WebSocket | null = null;
 let url = '';
 let canvas: OffscreenCanvas | null = null;
-let ctx2d: OffscreenCanvasRenderingContext2D | null = null;
+let gpuRenderer: GPURenderer | null = null;
 let glRenderer: GLRenderer | null = null;
+let ctx2d: OffscreenCanvasRenderingContext2D | null = null;
 let sharpenAmount = 0;
 let audioDecoder: AudioDecoder | null = null;
 let audioPort: MessagePort | null = null;
 let audioTs = 0;
 let wantVideo = true;
 let wantAudio = false;
+let supportedCodecs: SupportedCodecs = {
+	h264: true,
+	h264Hw: false,
+	hevc: false,
+	hevcHw: false,
+	h264_444: false,
+};
 
 // Optional WebTransport (QUIC) media upgrade state.
 interface WtSession {
@@ -44,7 +56,143 @@ interface WtSession {
 let wt: WtSession | null = null;
 let wtAttempted = false;
 
-// ---- WebGL2 zero-copy renderer with Contrast Adaptive Sharpening (CAS) ----
+// ---- WebGPU zero-copy renderer (`importExternalTexture` + 5-tap CAS sharpening) ----
+
+const WGSL_SRC = `
+struct Params {
+	texel: vec2<f32>,
+	sharp: f32,
+	_pad: f32,
+};
+
+@group(0) @binding(0) var samp: sampler;
+@group(0) @binding(1) var extTex: texture_external;
+@group(0) @binding(2) var<uniform> params: Params;
+
+struct VsOut {
+	@builtin(position) pos: vec4<f32>,
+	@location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs(@builtin(vertex_index) vid: u32) -> VsOut {
+	var quad = array<vec2<f32>, 4>(
+		vec2<f32>(0.0, 0.0),
+		vec2<f32>(1.0, 0.0),
+		vec2<f32>(0.0, 1.0),
+		vec2<f32>(1.0, 1.0)
+	);
+	let q = quad[vid];
+	var out: VsOut;
+	out.uv = q;
+	out.pos = vec4<f32>(q.x * 2.0 - 1.0, 1.0 - q.y * 2.0, 0.0, 1.0);
+	return out;
+}
+
+@fragment
+fn fs(in: VsOut) -> @location(0) vec4<f32> {
+	let c = textureSampleBaseClampToEdge(extTex, samp, in.uv).rgb;
+	if (params.sharp <= 0.001) {
+		return vec4<f32>(c, 1.0);
+	}
+	let n = textureSampleBaseClampToEdge(extTex, samp, in.uv + vec2<f32>(0.0, -params.texel.y)).rgb;
+	let s = textureSampleBaseClampToEdge(extTex, samp, in.uv + vec2<f32>(0.0,  params.texel.y)).rgb;
+	let e = textureSampleBaseClampToEdge(extTex, samp, in.uv + vec2<f32>( params.texel.x, 0.0)).rgb;
+	let w = textureSampleBaseClampToEdge(extTex, samp, in.uv + vec2<f32>(-params.texel.x, 0.0)).rgb;
+	let mn = min(c, min(min(n, s), min(e, w)));
+	let mx = max(c, max(max(n, s), max(e, w)));
+	let amp = sqrt(clamp(min(mn, vec3<f32>(1.0) - mx) / max(mx, vec3<f32>(1e-5)), vec3<f32>(0.0), vec3<f32>(1.0)));
+	let peak = -1.0 / mix(8.0, 5.0, params.sharp);
+	let weight = amp * peak;
+	let num = (n + s + e + w) * weight + c;
+	let den = 4.0 * weight + vec3<f32>(1.0);
+	return vec4<f32>(clamp(num / den, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+`;
+
+class GPURenderer {
+	device: any;
+	ctx: any;
+	pipeline: any;
+	sampler: any;
+	uniformBuf: any;
+	format: string;
+	uniformData = new Float32Array(4);
+
+	constructor(device: any, ctx: any, format: string) {
+		this.device = device;
+		this.ctx = ctx;
+		this.format = format;
+		this.configure();
+
+		const module = device.createShaderModule({ code: WGSL_SRC });
+		this.pipeline = device.createRenderPipeline({
+			layout: 'auto',
+			vertex: { module, entryPoint: 'vs' },
+			fragment: {
+				module,
+				entryPoint: 'fs',
+				targets: [{ format }],
+			},
+			primitive: { topology: 'triangle-strip' },
+		});
+		this.sampler = device.createSampler({
+			magFilter: 'linear',
+			minFilter: 'linear',
+		});
+		this.uniformBuf = device.createBuffer({
+			size: 16,
+			usage: 0x0040 | 0x0008, // UNIFORM | COPY_DST
+		});
+	}
+
+	configure() {
+		this.ctx.configure({
+			device: this.device,
+			format: this.format,
+			alphaMode: 'opaque',
+		});
+	}
+
+	draw(frame: VideoFrame, sharp: number) {
+		const fw = frame.displayWidth || 1;
+		const fh = frame.displayHeight || 1;
+		this.uniformData[0] = 1 / fw;
+		this.uniformData[1] = 1 / fh;
+		this.uniformData[2] = sharp;
+		this.uniformData[3] = 0;
+		this.device.queue.writeBuffer(this.uniformBuf, 0, this.uniformData);
+
+		const extTex = this.device.importExternalTexture({ source: frame });
+		const bindGroup = this.device.createBindGroup({
+			layout: this.pipeline.getBindGroupLayout(0),
+			entries: [
+				{ binding: 0, resource: this.sampler },
+				{ binding: 1, resource: extTex },
+				{ binding: 2, resource: { buffer: this.uniformBuf } },
+			],
+		});
+
+		const encoder = this.device.createCommandEncoder();
+		const pass = encoder.beginRenderPass({
+			colorAttachments: [
+				{
+					view: this.ctx.getCurrentTexture().createView(),
+					loadOp: 'clear',
+					storeOp: 'store',
+					clearValue: { r: 0, g: 0, b: 0, a: 1 },
+				},
+			],
+		});
+		pass.setPipeline(this.pipeline);
+		pass.setBindGroup(0, bindGroup);
+		pass.draw(4);
+		pass.end();
+		this.device.queue.submit([encoder.finish()]);
+	}
+}
+
+// ---- WebGL2 renderer with Contrast Adaptive Sharpening (CAS) ----
 
 const VS_SRC = `#version 300 es
 precision highp float;
@@ -72,7 +220,6 @@ void main() {
 		outColor = vec4(c, 1.0);
 		return;
 	}
-	// Lightweight 5-tap Contrast Adaptive Sharpening (CAS) for razor-sharp UI text.
 	vec3 n = texture(uTex, vUv + vec2(0.0, -uTexel.y)).rgb;
 	vec3 s = texture(uTex, vUv + vec2(0.0,  uTexel.y)).rgb;
 	vec3 e = texture(uTex, vUv + vec2( uTexel.x, 0.0)).rgb;
@@ -154,34 +301,56 @@ class GLRenderer {
 	}
 }
 
-function initRenderer(c: OffscreenCanvas) {
-	if (presentToMain) return;
-	if (!glRenderer && !ctx2d) {
+async function initRenderer(c: OffscreenCanvas) {
+	if (presentToMain || gpuRenderer || glRenderer || ctx2d) return;
+
+	// Prefer WebGPU (`importExternalTexture` zero-copy GPU path) when available.
+	const navGpu = (navigator as any).gpu;
+	if (!forceWebGL && navGpu) {
 		try {
-			const gl = c.getContext('webgl2', {
-				alpha: false,
-				antialias: false,
-				depth: false,
-				stencil: false,
-				desynchronized: true,
-				preserveDrawingBuffer: true,
-				powerPreference: 'high-performance',
+			const adapter = await navGpu.requestAdapter({
+				powerPreference: 'low-power',
 			});
-			if (gl) {
-				glRenderer = new GLRenderer(gl);
-				return;
+			if (adapter) {
+				const device = await adapter.requestDevice();
+				if (typeof device.importExternalTexture === 'function') {
+					const ctx = c.getContext('webgpu' as any);
+					if (ctx) {
+						const format = navGpu.getPreferredCanvasFormat();
+						gpuRenderer = new GPURenderer(device, ctx, format);
+						return;
+					}
+				}
 			}
 		} catch (e) {
-			post({ t: 'log', s: 'WebGL2 unavailable, falling back to 2D canvas: ' + e });
+			post({ t: 'log', s: 'WebGPU unavailable, falling back to WebGL2: ' + e });
 		}
+	}
+
+	try {
+		const gl = c.getContext('webgl2', {
+			alpha: false,
+			antialias: false,
+			depth: false,
+			stencil: false,
+			desynchronized: true,
+			preserveDrawingBuffer: true,
+			powerPreference: 'low-power',
+		});
+		if (gl) {
+			glRenderer = new GLRenderer(gl);
+			return;
+		}
+	} catch (e) {
+		post({ t: 'log', s: 'WebGL2 unavailable, falling back to 2D canvas: ' + e });
+	}
+	try {
+		ctx2d = c.getContext('2d', { alpha: false, desynchronized: true });
+	} catch {
 		try {
-			ctx2d = c.getContext('2d', { alpha: false, desynchronized: true });
+			ctx2d = c.getContext('2d');
 		} catch {
-			try {
-				ctx2d = c.getContext('2d');
-			} catch {
-				ctx2d = null;
-			}
+			ctx2d = null;
 		}
 	}
 }
@@ -191,6 +360,7 @@ function initRenderer(c: OffscreenCanvas) {
 interface StripeState {
 	dec: VideoDecoder | null;
 	codec: string | null;
+	hwDecode: boolean;
 	waitingKey: boolean;
 	ts: number;
 	ids: Map<number, number>;
@@ -269,7 +439,6 @@ function closeWebTransport() {
 	try {
 		cur.transport.close();
 	} catch {}
-	// Re-enable video on WebSocket fallback seamlessly.
 	if (ws && ws.readyState === WebSocket.OPEN && wantVideo) {
 		resetDecoder();
 		ws.send(cmd.video(true));
@@ -298,16 +467,21 @@ async function tryWebTransport(cfg: WebTransportConfig) {
 		const sess: WtSession = { transport, ctrlWriter, closed: false };
 		wt = sess;
 
-		// Pause media on WebSocket and switch video/audio to QUIC WebTransport.
 		if (ws && ws.readyState === WebSocket.OPEN) {
 			ws.send(cmd.video(false));
 			ws.send(cmd.audio(false));
 		}
 		resetDecoder();
+		sendControl(
+			cmd.caps(
+				supportedCodecs.h264,
+				supportedCodecs.hevcHw || supportedCodecs.hevc,
+				supportedCodecs.h264_444
+			)
+		);
 		sendControl(cmd.video(wantVideo));
 		sendControl(cmd.audio(wantAudio));
 
-		// Read framed text control messages from server.
 		(async () => {
 			const reader = bi.readable.getReader();
 			let acc = new Uint8Array(0);
@@ -328,16 +502,13 @@ async function tryWebTransport(cfg: WebTransportConfig) {
 						if (acc.length < 5 + len) break;
 						const payload = acc.subarray(5, 5 + len);
 						acc = acc.subarray(5 + len);
-						if (kind === 0x00) {
-							onText(decoderUtf8.decode(payload));
-						}
+						if (kind === 0x00) onText(decoderUtf8.decode(payload));
 					}
 				}
 			} catch {}
 			closeWebTransport();
 		})();
 
-		// Read per-frame unidirectional QUIC streams (zero head-of-line blocking).
 		(async () => {
 			const reader = transport.incomingUnidirectionalStreams.getReader();
 			try {
@@ -371,7 +542,6 @@ async function tryWebTransport(cfg: WebTransportConfig) {
 			} catch {}
 		})();
 
-		// Read unreliable QUIC datagrams (Opus audio).
 		if (transport.datagrams?.readable) {
 			(async () => {
 				const dr = transport.datagrams.readable.getReader();
@@ -387,7 +557,7 @@ async function tryWebTransport(cfg: WebTransportConfig) {
 
 		transport.closed.then(() => closeWebTransport()).catch(() => closeWebTransport());
 	} catch {
-		// Expected when behind a TCP-only proxy like Cloudflare Tunnel; stay on WebSocket.
+		// Expected behind TCP-only proxies like Cloudflare Tunnel.
 	}
 }
 
@@ -421,6 +591,13 @@ function connect() {
 	sock.binaryType = 'arraybuffer';
 	sock.addEventListener('open', () => {
 		post({ t: 'status', s: 'open' });
+		sendControl(
+			cmd.caps(
+				supportedCodecs.h264,
+				supportedCodecs.hevcHw || supportedCodecs.hevc,
+				supportedCodecs.h264_444
+			)
+		);
 		sendControl(cmd.video(wantVideo));
 		sendControl(cmd.audio(wantAudio));
 	});
@@ -458,8 +635,8 @@ function onText(s: string) {
 			if (canvas.width !== m.w || canvas.height !== m.h) {
 				canvas.width = m.w;
 				canvas.height = m.h;
+				if (gpuRenderer) gpuRenderer.configure();
 			}
-			initRenderer(canvas);
 			layout = m.stripes && m.stripes.length ? m.stripes : [[0, m.h]];
 			resetDecoder();
 		}
@@ -495,7 +672,6 @@ function requestKeyframe() {
 
 const hex2 = (x: number) => x.toString(16).padStart(2, '0');
 
-/** Strip Annex-B emulation prevention bytes (0x00 0x00 0x03 -> 0x00 0x00). */
 function stripEpb(nal: Uint8Array): Uint8Array {
 	const out: number[] = [];
 	for (let i = 0; i < nal.length; i++) {
@@ -513,7 +689,6 @@ function reverseBits32(v: number): number {
 	return r >>> 0;
 }
 
-/** avc1.PPCCLL from the first H.264 SPS (NAL type 7) in Annex-B. */
 function codecFromH264Sps(d: Uint8Array): string | null {
 	for (let i = 0; i + 6 < d.length; i++) {
 		if (
@@ -528,13 +703,11 @@ function codecFromH264Sps(d: Uint8Array): string | null {
 	return null;
 }
 
-/** hvc1.<space><profile>.<compat>.<tier><level>.<constraints> from HEVC SPS (NAL type 33). */
 function codecFromHevcSps(d: Uint8Array): string | null {
 	for (let i = 0; i + 16 < d.length; i++) {
 		if (d[i] === 0 && d[i + 1] === 0 && d[i + 2] === 1) {
 			const nalType = (d[i + 3] >>> 1) & 0x3f;
 			if (nalType !== 33) continue;
-			// Grab up to 32 bytes of the SPS NAL payload (after 2-byte HEVC NAL header).
 			let end = Math.min(d.length, i + 3 + 36);
 			for (let j = i + 5; j + 2 < end; j++) {
 				if (d[j] === 0 && d[j + 1] === 0 && (d[j + 2] === 1 || d[j + 2] === 0)) {
@@ -544,8 +717,6 @@ function codecFromHevcSps(d: Uint8Array): string | null {
 			}
 			const rbsp = stripEpb(d.subarray(i + 5, end));
 			if (rbsp.length < 13) continue;
-			// rbsp[0]: sps_video_parameter_set_id(4), max_sub_layers_minus1(3), temporal_id_nesting(1)
-			// rbsp[1..12]: profile_tier_level(1, max_sub_layers_minus1)
 			const b1 = rbsp[1];
 			const profileSpace = (b1 >>> 6) & 0x03;
 			const tierFlag = (b1 >>> 5) & 0x01;
@@ -556,7 +727,6 @@ function codecFromHevcSps(d: Uint8Array): string | null {
 			const levelIdc = rbsp[12];
 			const spaceStr = ['', 'A', 'B', 'C'][profileSpace] || '';
 			const tierStr = tierFlag ? 'H' : 'L';
-			// Trim trailing zero constraint bytes (keep at least 1).
 			const constraints = Array.from(rbsp.subarray(6, 12));
 			while (constraints.length > 1 && constraints[constraints.length - 1] === 0) {
 				constraints.pop();
@@ -579,23 +749,36 @@ function codecForKeyframe(data: Uint8Array, codecId: number): string {
 }
 
 async function probeSupportedCodecs() {
-	const check = async (codec: string) => {
+	const check = async (
+		codec: string,
+		hw: HardwareAcceleration
+	): Promise<boolean> => {
 		try {
 			const res = await VideoDecoder.isConfigSupported({
 				codec,
 				optimizeForLatency: true,
+				hardwareAcceleration: hw,
 			});
 			return !!res.supported;
 		} catch {
 			return false;
 		}
 	};
-	const [h264, hevc, h264_444] = await Promise.all([
-		check('avc1.640033'),
-		check('hvc1.1.6.L120.90'),
-		check('avc1.f40033'),
+	const [h264Hw, h264Any, hevcHw, hevcAny, h264_444] = await Promise.all([
+		check('avc1.640033', 'prefer-hardware'),
+		check('avc1.640033', 'no-preference'),
+		check('hvc1.1.6.L120.90', 'prefer-hardware'),
+		check('hvc1.1.6.L120.90', 'no-preference'),
+		check('avc1.f40033', 'no-preference'),
 	]);
-	post({ t: 'codecs', supported: { h264, hevc, h264_444 } });
+	supportedCodecs = {
+		h264: h264Hw || h264Any,
+		h264Hw,
+		hevc: hevcHw || hevcAny,
+		hevcHw,
+		h264_444,
+	};
+	post({ t: 'codecs', supported: supportedCodecs });
 }
 
 function stripeState(i: number): StripeState {
@@ -604,6 +787,7 @@ function stripeState(i: number): StripeState {
 		(stripes[i] = {
 			dec: null,
 			codec: null,
+			hwDecode: false,
 			waitingKey: true,
 			ts: 0,
 			ids: new Map(),
@@ -611,8 +795,15 @@ function stripeState(i: number): StripeState {
 	);
 }
 
-function makeDecoder(i: number, codec: string): VideoDecoder {
+function shouldPreferHardware(codecId: number): boolean {
+	if (codecId === WireCodec.Hevc) return supportedCodecs.hevcHw;
+	if (codecId === WireCodec.H264) return supportedCodecs.h264Hw;
+	return false;
+}
+
+function makeDecoder(i: number, codec: string, preferHw: boolean): VideoDecoder {
 	const sd = stripeState(i);
+	sd.hwDecode = preferHw;
 	const dec = new VideoDecoder({
 		output: (frame) => {
 			const id = sd.ids.get(frame.timestamp);
@@ -627,6 +818,11 @@ function makeDecoder(i: number, codec: string): VideoDecoder {
 		},
 		error: (e) => {
 			post({ t: 'log', s: `stripe ${i} decoder error (${codec}): ${e.message}` });
+			// If prefer-hardware rejected this stream, drop back to no-preference on next keyframe.
+			if (preferHw) {
+				if (codec.startsWith('hvc1.')) supportedCodecs.hevcHw = false;
+				else if (codec.startsWith('avc1.')) supportedCodecs.h264Hw = false;
+			}
 			resetDecoder();
 			requestKeyframe();
 		},
@@ -634,7 +830,7 @@ function makeDecoder(i: number, codec: string): VideoDecoder {
 	dec.configure({
 		codec,
 		optimizeForLatency: true,
-		hardwareAcceleration: 'no-preference',
+		hardwareAcceleration: preferHw ? 'prefer-hardware' : 'no-preference',
 	});
 	return dec;
 }
@@ -657,7 +853,14 @@ function flush() {
 			} else {
 				for (const g of f.got) {
 					if (!noDraw && canvas) {
-						if (glRenderer) {
+						if (gpuRenderer && layout.length <= 1) {
+							try {
+								gpuRenderer.draw(g.frame, sharpenAmount);
+							} catch (e) {
+								post({ t: 'log', s: 'WebGPU draw error: ' + e });
+								gpuRenderer = null;
+							}
+						} else if (glRenderer) {
 							glRenderer.draw(g.frame, g.y, canvas.width, canvas.height, sharpenAmount);
 						} else if (ctx2d) {
 							ctx2d.drawImage(g.frame, 0, g.y);
@@ -694,7 +897,13 @@ function onVideo(b: Uint8Array) {
 	}
 	if (h.key) {
 		const codec = codecForKeyframe(data, h.codecId);
-		if (!sd.dec || sd.dec.state === 'closed' || codec !== sd.codec) {
+		const preferHw = shouldPreferHardware(h.codecId);
+		if (
+			!sd.dec ||
+			sd.dec.state === 'closed' ||
+			codec !== sd.codec ||
+			preferHw !== sd.hwDecode
+		) {
 			if (sd.dec && sd.dec.state !== 'closed') {
 				try {
 					sd.dec.close();
@@ -703,7 +912,7 @@ function onVideo(b: Uint8Array) {
 			sd.codec = codec;
 			sd.ids.clear();
 			try {
-				sd.dec = makeDecoder(h.stripe, codec);
+				sd.dec = makeDecoder(h.stripe, codec, preferHw);
 			} catch (e) {
 				post({ t: 'log', s: `configure failed (${codec}): ${e}` });
 				f.need--;
@@ -781,10 +990,17 @@ setInterval(() => {
 		decodeMs: n ? st.decodeMs / n : 0,
 		pipeMs: n ? st.pipeMs / n : 0,
 		codec: stripes[0]?.codec ?? null,
+		hwDecode: stripes[0]?.hwDecode ?? false,
 		stripes: layout.length,
 		dropped: st.dropped,
 		queue: order.length,
-		renderer: presentToMain ? 'video' : glRenderer ? 'webgl2' : '2d',
+		renderer: presentToMain
+			? 'video'
+			: gpuRenderer && layout.length <= 1
+				? 'webgpu'
+				: glRenderer
+					? 'webgl2'
+					: '2d',
 		transport: wt && !wt.closed ? 'wt' : 'ws',
 	};
 	post(stats);
@@ -803,9 +1019,9 @@ self.addEventListener('message', (e: MessageEvent<ToWorker>) => {
 			url = m.url;
 			presentToMain = m.presentToMain;
 			sharpenAmount = m.sharpen ?? 0;
-			initRenderer(canvas);
-			probeSupportedCodecs();
-			connect();
+			Promise.all([initRenderer(canvas), probeSupportedCodecs()]).then(() => {
+				connect();
+			});
 			break;
 		case 'send':
 			sendControl(m.d);

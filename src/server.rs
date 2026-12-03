@@ -369,7 +369,7 @@ pub(crate) fn send_input(hub: &Hub, client: &Client, event: InputEvent) {
 /// Commands a --read-only viewer may send: acks, video and audio on/off, keyframe
 /// requests and ping replies. Everything else acts on the desktop (input, clipboard,
 /// microphone, resizing) and is dropped. The web client keeps the same list.
-const READ_ONLY_COMMANDS: &[&str] = &["a", "v", "au", "kf", "po"];
+const READ_ONLY_COMMANDS: &[&str] = &["a", "v", "au", "kf", "po", "cap"];
 
 pub(crate) fn handle_text(
     s: &AppState,
@@ -503,6 +503,17 @@ pub(crate) fn handle_text(
                 c.min_rtt_ms
                     .store(*rtts.iter().min().unwrap(), Ordering::Relaxed);
             }
+        }
+        "cap" => {
+            for pair in rest.split(',') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    if k.trim() == "hevc" {
+                        c.supports_hevc.store(v.trim() == "1", Ordering::Relaxed);
+                    }
+                }
+            }
+            c.caps_known.store(true, Ordering::Relaxed);
+            s.hub.wake();
         }
         // cf,key=val,key=val...: live stream settings from client toolbar.
         "cf" => {

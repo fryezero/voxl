@@ -9,11 +9,11 @@ This is a fork of **[tembo/voxl](https://github.com/tembo/voxl)** focused on mac
 ### Performance & Encoding
 
 - **Zero-copy Apple VideoToolbox hardware encoder (`--encoder=auto|videotoolbox|x264`):** Feeds ScreenCaptureKit's GPU-backed NV12 `CVPixelBuffer` directly into `VTCompressionSession` (`src/mac/vt.rs`) with no CPU lock/readback or NV12 → I420 conversion, dramatically cutting CPU usage and encode latency. Automatically patches Apple VideoToolbox's H.264 High Profile SPS VUI with `max_num_reorder_frames = 0`, `max_dec_frame_buffering = 1`, and sRGB/BT.601 colorimetry so WebCodecs hardware decoders output frames immediately with zero reorder deadlock.
-- **HEVC & Chroma 4:4:4 support (`--codec=h264|hevc|h264-444`):**
-  - Hardware-encoded **HEVC** via VideoToolbox with full HEVC SPS (`hvc1.*`) parsing and `VideoDecoder.isConfigSupported` browser capability probing.
+- **HEVC & Chroma 4:4:4 support (`--codec=auto|h264|hevc|h264-444`):**
+  - Hardware-encoded **HEVC** via VideoToolbox with full HEVC SPS (`hvc1.*`) parsing, `VideoDecoder.isConfigSupported` hardware probing (`prefer-hardware`), and automatic client capability negotiation (`auto` uses HEVC when all connected viewers support it, and H.264 otherwise).
   - **H.264 High 4:4:4 Predictive** (`X264_CSP_I444` / `high444`) with macOS BGRA capture and multithreaded BT.601 BGRA → I444 conversion for sharp colored text in terminals and IDEs.
 - **On-demand capture & graceful sleep/display recovery (`--on-demand`):** Enabled by default on macOS. Starts with ScreenCaptureKit suspended (`capture_active: false`), wakes the display and starts capture automatically when a viewer connects or `/screenshot` / `/record` / `/wait` is requested, and suspends back to idle 5 seconds after the last viewer leaves. Recovers cleanly from display sleep/wake and automatically re-detects changed CoreGraphics display IDs for both video and audio instead of exiting.
-- **WebGL2 zero-copy renderer with Contrast Adaptive Sharpening (CAS):** Decoded `VideoFrame`s render through a WebGL2 `OffscreenCanvas` shader (`texImage2D`) with an optional 5-tap CAS text-sharpening pass and automatic 2D canvas fallback.
+- **WebGPU zero-copy renderer (`importExternalTexture`) with Contrast Adaptive Sharpening (CAS):** Decoded `VideoFrame`s render straight on the GPU via WebGPU `importExternalTexture` with an optional 5-tap CAS text-sharpening shader (automatic fallback to WebGL2 and 2D `OffscreenCanvas`), paired with `hardwareAcceleration: 'prefer-hardware'` WebCodecs decoding.
 - **Optional WebTransport (HTTP/3 QUIC) + faster lossy-network recovery (`--webtransport`):** Serves video frames over per-frame unidirectional QUIC streams and Opus audio over QUIC datagrams using an auto-generated 14-day ECDSA certificate (`src/wt.rs`) advertised via `hello.webtransport`. Browsers automatically upgrade when UDP is reachable and stay seamlessly on WebSocket behind TCP-only proxies (such as Cloudflare Tunnel). Also tightens stall resync and congestion step-down in `src/video.rs`.
 
 ### Usability & macOS Integration
@@ -21,11 +21,11 @@ This is a fork of **[tembo/voxl](https://github.com/tembo/voxl)** focused on mac
 - **Live client settings popover & controls:** Adds a settings menu in the top-right toolbar with live reconfiguration over WebSocket (`cf,...`) without restarting the server:
   - **Quality preset:** *Crisp*, *Balanced*, *Smooth*, *Low BW*
   - **Video codec:** *H.264*, *HEVC*, *4:4:4* (automatically disables codecs unsupported by the viewer's browser)
-  - **Max frame rate:** *30*, *60*, *120 fps*
-  - **Text sharpening (WebGL CAS)** toggle
+  - **Max frame rate:** *30*, *60*, *100*, *120 fps*
+  - **Text sharpening (WebGPU/WebGL CAS)** toggle
   - **Swap `Ctrl` / `Cmd`** mode (*Auto*, *Swap*, *Raw*)
   - **Desktop audio** mute button and volume slider
-  - **Stats overlay** toggle (FPS, Mbps, WebGL2/2D renderer, WT/WS transport, encoder backend/codec, queue)
+  - **Stats overlay** toggle (FPS, Mbps, WebGPU/WebGL2/2D renderer, HW/SW decode, WT/WS transport, encoder backend/codec, queue)
   - **Quick shortcuts bar** (`Esc`, `Tab`, `⌘ Space`, `⌘ Tab`, `⌘ C`, `⌘ V`, `⌃ C`)
 - **Native macOS Menu Bar app (`src/mac/menubar.rs`):** Runs as a menu bar accessory (no Dock icon, disableable via `--no-menubar`) showing live viewer/encoder status, **Pause / Resume Streaming**, **Copy Public / Local URL**, clickable **Screen Recording** and **Accessibility** permission status links, **Open Logs**, and **Quit**.
 - **Persistent local Keychain code signing (`scripts/build-macos-app.sh`):** Builds, packages `/Applications/Voxl.app`, and signs with a persistent local `"Voxl Local Signing"` certificate in your login keychain so macOS Screen Recording and Accessibility permissions survive rebuilds.
@@ -34,7 +34,7 @@ This is a fork of **[tembo/voxl](https://github.com/tembo/voxl)** focused on mac
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--codec` | `h264` | Video codec: `h264`, `hevc`, or `h264-444` |
+| `--codec` | `auto` (macOS), `h264` (other) | Video codec: `auto`, `h264`, `hevc`, or `h264-444` |
 | `--encoder` | `auto` | Encoder backend: `auto` (VideoToolbox on macOS, x264 elsewhere), `videotoolbox`, or `x264` |
 | `--on-demand` | `true` (macOS), `false` (other) | Suspend capture when no viewers or API requests are active |
 | `--webtransport` | `false` | Enable optional HTTP/3 QUIC WebTransport listener |

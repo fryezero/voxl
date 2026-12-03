@@ -20,6 +20,7 @@ pub struct VideoConfig {
     pub preset: String,
     pub preset_name: String,
     pub codec: crate::encoder::Codec,
+    pub auto_codec: bool,
     pub encoder_backend: crate::encoder::EncoderBackend,
     pub on_demand: bool,
     pub threads: u32,
@@ -76,6 +77,7 @@ struct Pipeline {
 fn apply_config_patch(cfg: &mut VideoConfig, patch: crate::hub::StreamConfigPatch) -> bool {
     let mut needs_rebuild = false;
     if let Some(codec) = patch.codec {
+        cfg.auto_codec = false;
         if codec != cfg.codec {
             cfg.codec = codec;
             #[cfg(target_os = "macos")]
@@ -199,6 +201,16 @@ pub fn spawn(
                         {
                             crate::mac::wake_display();
                             crate::mac::ensure_active_display(cfg.display.as_deref());
+                            if cfg.auto_codec
+                                && cfg.encoder_backend != crate::encoder::EncoderBackend::X264
+                            {
+                                cfg.codec = if hub.all_viewers_support_hevc() {
+                                    crate::encoder::Codec::Hevc
+                                } else {
+                                    crate::encoder::Codec::H264
+                                };
+                                crate::mac::set_chroma(cfg.codec.chroma());
+                            }
                         }
                         match build(&cfg, &hub) {
                             Ok(p) => p,
@@ -754,6 +766,23 @@ fn capture_loop(
             update_hub_encoder_info(&hub, cfg, &backend, cfg.codec);
             let hello = hub.hello();
             hub.broadcast(|| Out::Text(hello.clone()));
+        }
+        #[cfg(target_os = "macos")]
+        if cfg.auto_codec && cfg.encoder_backend != crate::encoder::EncoderBackend::X264 {
+            let clients = hub.video_clients();
+            if !clients.is_empty() && clients.iter().all(|c| c.caps_known.load(Ordering::Relaxed)) {
+                let want = if hub.all_viewers_support_hevc() {
+                    crate::encoder::Codec::Hevc
+                } else {
+                    crate::encoder::Codec::H264
+                };
+                if want != cfg.codec {
+                    cfg.codec = want;
+                    crate::mac::set_chroma(want.chroma());
+                    log::info!("auto-codec: switching to {}", want.as_str());
+                    return Ok(());
+                }
+            }
         }
         #[cfg(target_os = "macos")]
         if hub.display_req.lock().is_some() {

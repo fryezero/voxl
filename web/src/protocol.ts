@@ -100,6 +100,9 @@ export const cmd = {
 		Object.entries(kv)
 			.map(([k, v]) => `${k}=${v}`)
 			.join(','),
+	/** Advertise browser hardware codec capabilities to server. */
+	caps: (h264: boolean, hevc: boolean, h264_444: boolean) =>
+		`cap,h264=${h264 ? 1 : 0},hevc=${hevc ? 1 : 0},h264_444=${h264_444 ? 1 : 0}`,
 } as const;
 
 /** Wire codec ID carried in byte 13 of the 16-byte video header. */
@@ -146,7 +149,9 @@ export interface StripeFrame {
 
 export interface SupportedCodecs {
 	h264: boolean;
+	h264Hw: boolean;
 	hevc: boolean;
+	hevcHw: boolean;
 	h264_444: boolean;
 }
 
@@ -157,10 +162,11 @@ export interface Stats {
 	decodeMs: number;
 	pipeMs: number;
 	codec: string | null;
+	hwDecode: boolean;
 	stripes: number;
 	dropped: number;
 	queue: number;
-	renderer: 'webgl2' | '2d' | 'video';
+	renderer: 'webgpu' | 'webgl2' | '2d' | 'video';
 	transport: 'wt' | 'ws';
 }
 

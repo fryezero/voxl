@@ -78,6 +78,10 @@ pub struct Client {
     pub needs_keyframe: AtomicBool,
     /// Has received a keyframe since (re)starting video.
     pub started: AtomicBool,
+    /// Browser reported WebCodecs HEVC support via `cap,...`.
+    pub supports_hevc: AtomicBool,
+    /// Browser has sent its capability report.
+    pub caps_known: AtomicBool,
     pub delay: Mutex<DelayEst>,
 }
 
@@ -419,6 +423,8 @@ impl Hub {
             }),
             needs_keyframe: AtomicBool::new(true),
             started: AtomicBool::new(false),
+            supports_hevc: AtomicBool::new(false),
+            caps_known: AtomicBool::new(false),
             delay: Mutex::new(DelayEst {
                 base_ms: f64::MAX,
                 base_at: Instant::now(),
@@ -441,6 +447,16 @@ impl Hub {
             .filter(|c| c.video.load(Ordering::Relaxed))
             .cloned()
             .collect()
+    }
+
+    /// True when at least one video viewer is connected and every connected viewer
+    /// has reported HEVC WebCodecs support.
+    pub fn all_viewers_support_hevc(&self) -> bool {
+        let clients = self.video_clients();
+        !clients.is_empty()
+            && clients.iter().all(|c| {
+                c.caps_known.load(Ordering::Relaxed) && c.supports_hevc.load(Ordering::Relaxed)
+            })
     }
 
     /// The `hello` message: current geometry plus the server's settings.

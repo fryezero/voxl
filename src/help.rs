@@ -30,7 +30,7 @@ Login:
                                 (default: any)
 
 Video:
-  --codec                       h264, hevc, or h264-444 (default h264)
+  --codec                       auto, h264, hevc, or h264-444 (default auto)
   --encoder                     auto, videotoolbox, or x264 (default auto)
   --on-demand                   suspend capture when idle (default: true on macOS)
   --framerate                   max frames per second (default 60)

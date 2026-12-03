@@ -358,7 +358,8 @@ export function setupToolbar(app: App, hooks: ToolbarHooks): ToolbarHandle {
 		if (!enc) return;
 		presetSeg.setActive(enc.preset || 'balanced');
 		codecSeg.setActive(enc.codec || 'h264');
-		const fpsStr = enc.fps >= 90 ? '120' : enc.fps <= 40 ? '30' : '60';
+		const fpsStr =
+			enc.fps >= 110 ? '120' : enc.fps >= 80 ? '100' : enc.fps <= 40 ? '30' : '60';
 		fpsSeg.setActive(fpsStr);
 	}
 
