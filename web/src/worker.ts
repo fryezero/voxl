@@ -25,7 +25,10 @@ declare const self: DedicatedWorkerGlobalScope;
 
 const searchParams = new URLSearchParams(self.location.search);
 const noDraw = /nodraw/.test(self.location.search);
-const forceWebGL = searchParams.get('renderer') === 'webgl2';
+// Default to WebGL2 (shares ANGLE D3D11 directly with Windows D3D11VideoDecoder,
+// avoiding Intel's disable_sharing_nv12_from_d3d11_to_d3d12 D3D12 WebGPU bug).
+// Opt in to WebGPU with ?renderer=webgpu.
+const useWebGPU = searchParams.get('renderer') === 'webgpu';
 let presentToMain = false;
 let ws: WebSocket | null = null;
 let url = '';
@@ -304,9 +307,9 @@ class GLRenderer {
 async function initRenderer(c: OffscreenCanvas) {
 	if (presentToMain || gpuRenderer || glRenderer || ctx2d) return;
 
-	// Prefer WebGPU (`importExternalTexture` zero-copy GPU path) when available.
+	// Optional WebGPU (`?renderer=webgpu`): uses `importExternalTexture`.
 	const navGpu = (navigator as any).gpu;
-	if (!forceWebGL && navGpu) {
+	if (useWebGPU && navGpu) {
 		try {
 			const adapter = await navGpu.requestAdapter({
 				powerPreference: 'low-power',
@@ -732,7 +735,8 @@ function codecFromHevcSps(d: Uint8Array): string | null {
 				constraints.pop();
 			}
 			const cStr = constraints.map((c) => c.toString(16).toUpperCase()).join('.');
-			return `hvc1.${spaceStr}${profileIdc}.${compatHex}.${tierStr}${levelIdc}.${cStr}`;
+			// Annex-B in-band parameter sets use `hev1.` per WebCodecs HEVC registration.
+			return `hev1.${spaceStr}${profileIdc}.${compatHex}.${tierStr}${levelIdc}.${cStr}`;
 		}
 	}
 	return null;
@@ -740,7 +744,7 @@ function codecFromHevcSps(d: Uint8Array): string | null {
 
 function codecForKeyframe(data: Uint8Array, codecId: number): string {
 	if (codecId === WireCodec.Hevc) {
-		return codecFromHevcSps(data) || 'hvc1.1.6.L120.90';
+		return codecFromHevcSps(data) || 'hev1.1.6.L153.B0';
 	}
 	if (codecId === WireCodec.H264_444) {
 		return codecFromH264Sps(data) || 'avc1.f40034';
@@ -767,15 +771,15 @@ async function probeSupportedCodecs() {
 	const [h264Hw, h264Any, hevcHw, hevcAny, h264_444] = await Promise.all([
 		check('avc1.640033', 'prefer-hardware'),
 		check('avc1.640033', 'no-preference'),
-		check('hvc1.1.6.L120.90', 'prefer-hardware'),
-		check('hvc1.1.6.L120.90', 'no-preference'),
+		check('hev1.1.6.L153.B0', 'prefer-hardware'),
+		check('hvc1.1.6.L153.B0', 'prefer-hardware'),
 		check('avc1.f40033', 'no-preference'),
 	]);
 	supportedCodecs = {
 		h264: h264Hw || h264Any,
 		h264Hw,
 		hevc: hevcHw || hevcAny,
-		hevcHw,
+		hevcHw: hevcHw || hevcAny,
 		h264_444,
 	};
 	post({ t: 'codecs', supported: supportedCodecs });
@@ -818,10 +822,15 @@ function makeDecoder(i: number, codec: string, preferHw: boolean): VideoDecoder 
 		},
 		error: (e) => {
 			post({ t: 'log', s: `stripe ${i} decoder error (${codec}): ${e.message}` });
-			// If prefer-hardware rejected this stream, drop back to no-preference on next keyframe.
-			if (preferHw) {
-				if (codec.startsWith('hvc1.')) supportedCodecs.hevcHw = false;
-				else if (codec.startsWith('avc1.')) supportedCodecs.h264Hw = false;
+			if (codec.startsWith('hev1.') || codec.startsWith('hvc1.')) {
+				// If HEVC fails to decode on this browser/GPU, fall back cleanly to H.264.
+				supportedCodecs.hevc = false;
+				supportedCodecs.hevcHw = false;
+				post({ t: 'codecs', supported: supportedCodecs });
+				sendControl(cmd.caps(supportedCodecs.h264, false, supportedCodecs.h264_444));
+				sendControl(cmd.config({ codec: 'h264' }));
+			} else if (preferHw && codec.startsWith('avc1.')) {
+				supportedCodecs.h264Hw = false;
 			}
 			resetDecoder();
 			requestKeyframe();
