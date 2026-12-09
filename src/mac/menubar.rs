@@ -2,7 +2,8 @@
 //!
 //! Runs on the AppKit main thread (`NSApplicationActivationPolicy::Accessory` so there is
 //! no Dock icon) and exposes live viewer/encoder status, Pause/Resume streaming, Copy URL,
-//! macOS privacy permission checks (clicking opens System Settings), and Quit.
+//! macOS privacy permission checks (clicking opens System Settings), switching between
+//! the desktop stream and file-transfer-only mode (--mode=files), and Quit.
 
 use crate::hub::{Hub, Out};
 use crate::input::InputEvent;
@@ -20,6 +21,10 @@ use std::sync::Arc;
 pub struct MenuConfig {
     pub public_url: Option<String>,
     pub local_url: String,
+    /// Running with --mode=files: no stream, so no pause or permission items.
+    pub files_only: bool,
+    /// The shared folder, shown in file transfer mode.
+    pub files_root: String,
 }
 
 struct MenuIvars {
@@ -96,6 +101,22 @@ define_class!(
             }
         }
 
+        #[unsafe(method(switchMode:))]
+        fn switch_mode(&self, _sender: Option<&NSObject>) {
+            let files = !self.ivars().cfg.files_only;
+            log::info!(
+                "switching to {} mode via menu bar",
+                if files { "file transfer" } else { "remote desktop" }
+            );
+            if let Some(tx) = self.ivars().hub.input.lock().as_ref() {
+                let _ = tx.send(InputEvent::Shutdown);
+            }
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                restart_in_mode(files);
+            });
+        }
+
         #[unsafe(method(quitVoxl:))]
         fn quit_voxl(&self, _sender: Option<&NSObject>) {
             log::info!("quitting via menu bar");
@@ -104,11 +125,39 @@ define_class!(
             }
             std::thread::spawn(|| {
                 std::thread::sleep(std::time::Duration::from_millis(120));
+                unload_launch_agent();
                 std::process::exit(0);
             });
         }
     }
 );
+
+/// Quitting from the menu bar means voxl stays closed: when launchd started it (a
+/// LaunchAgent, which may have KeepAlive set), unload that job first so launchd does not
+/// start it again; it runs again when launched (scripts/voxl-launch.sh, or a login if
+/// its plist is in ~/Library/LaunchAgents). Unloading stops this process
+/// (SIGTERM, which exits cleanly); the caller exits anyway if that does not happen.
+fn unload_launch_agent() {
+    // launchd names its jobs' processes by label; "0" when started from a shell, and
+    // "application.<bundle id>..." when opened from Finder.
+    let Ok(label) = std::env::var("XPC_SERVICE_NAME") else {
+        return;
+    };
+    if label.is_empty() || label == "0" || label.starts_with("application.") {
+        return;
+    }
+    let uid = unsafe { libc::getuid() };
+    log::info!("unloading launchd job {label} so voxl stays closed");
+    match std::process::Command::new("/bin/launchctl")
+        .arg("bootout")
+        .arg(format!("gui/{uid}/{label}"))
+        .spawn()
+    {
+        // launchd sends SIGTERM while bootout runs; give it a moment.
+        Ok(_) => std::thread::sleep(std::time::Duration::from_secs(3)),
+        Err(e) => log::warn!("cannot unload {label}: {e}"),
+    }
+}
 
 impl MenuController {
     fn new(mtm: MainThreadMarker, hub: Arc<Hub>, cfg: MenuConfig) -> Retained<Self> {
@@ -155,16 +204,35 @@ impl MenuController {
 
         menu.addItem(&NSMenuItem::separatorItem(mtm));
 
-        let item_toggle = unsafe {
+        let files_only = self.ivars().cfg.files_only;
+        let item_toggle = (!files_only).then(|| {
+            let it = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    mtm.alloc(),
+                    &NSString::from_str("Pause Streaming"),
+                    Some(sel!(togglePause:)),
+                    &NSString::from_str(""),
+                )
+            };
+            unsafe { it.setTarget(Some(self)) };
+            menu.addItem(&it);
+            it
+        });
+
+        let switch = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 mtm.alloc(),
-                &NSString::from_str("Pause Streaming"),
-                Some(sel!(togglePause:)),
+                &NSString::from_str(if files_only {
+                    "Switch to Remote Desktop Mode"
+                } else {
+                    "Switch to File Transfer Mode"
+                }),
+                Some(sel!(switchMode:)),
                 &NSString::from_str(""),
             )
         };
-        unsafe { item_toggle.setTarget(Some(self)) };
-        menu.addItem(&item_toggle);
+        unsafe { switch.setTarget(Some(self)) };
+        menu.addItem(&switch);
 
         if let Some(pub_url) = &self.ivars().cfg.public_url {
             let label = format!("Copy URL ({pub_url})");
@@ -191,29 +259,32 @@ impl MenuController {
         unsafe { copy_local.setTarget(Some(self)) };
         menu.addItem(&copy_local);
 
-        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        // Screen Recording and Accessibility only matter for streaming the desktop.
+        let permissions = (!files_only).then(|| {
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+            let item_screen = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    mtm.alloc(),
+                    &NSString::from_str("Screen Recording: checking…"),
+                    Some(sel!(openScreenSettings:)),
+                    &NSString::from_str(""),
+                )
+            };
+            unsafe { item_screen.setTarget(Some(self)) };
+            menu.addItem(&item_screen);
 
-        let item_screen = unsafe {
-            NSMenuItem::initWithTitle_action_keyEquivalent(
-                mtm.alloc(),
-                &NSString::from_str("Screen Recording: checking…"),
-                Some(sel!(openScreenSettings:)),
-                &NSString::from_str(""),
-            )
-        };
-        unsafe { item_screen.setTarget(Some(self)) };
-        menu.addItem(&item_screen);
-
-        let item_access = unsafe {
-            NSMenuItem::initWithTitle_action_keyEquivalent(
-                mtm.alloc(),
-                &NSString::from_str("Accessibility: checking…"),
-                Some(sel!(openAccessibilitySettings:)),
-                &NSString::from_str(""),
-            )
-        };
-        unsafe { item_access.setTarget(Some(self)) };
-        menu.addItem(&item_access);
+            let item_access = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    mtm.alloc(),
+                    &NSString::from_str("Accessibility: checking…"),
+                    Some(sel!(openAccessibilitySettings:)),
+                    &NSString::from_str(""),
+                )
+            };
+            unsafe { item_access.setTarget(Some(self)) };
+            menu.addItem(&item_access);
+            (item_screen, item_access)
+        });
 
         menu.addItem(&NSMenuItem::separatorItem(mtm));
 
@@ -231,7 +302,7 @@ impl MenuController {
         let quit = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 mtm.alloc(),
-                &NSString::from_str("Quit Voxl"),
+                &NSString::from_str("Quit Voxl Completely"),
                 Some(sel!(quitVoxl:)),
                 &NSString::from_str("q"),
             )
@@ -243,9 +314,11 @@ impl MenuController {
 
         *self.ivars().status_item.borrow_mut() = Some(item);
         *self.ivars().item_status.borrow_mut() = Some(item_status);
-        *self.ivars().item_toggle.borrow_mut() = Some(item_toggle);
-        *self.ivars().item_screen.borrow_mut() = Some(item_screen);
-        *self.ivars().item_access.borrow_mut() = Some(item_access);
+        *self.ivars().item_toggle.borrow_mut() = item_toggle;
+        if let Some((item_screen, item_access)) = permissions {
+            *self.ivars().item_screen.borrow_mut() = Some(item_screen);
+            *self.ivars().item_access.borrow_mut() = Some(item_access);
+        }
 
         self.update_ui();
 
@@ -261,6 +334,9 @@ impl MenuController {
     }
 
     fn update_ui(&self) {
+        if self.ivars().cfg.files_only {
+            return self.update_files_ui();
+        }
         let hub = &self.ivars().hub;
         let paused = hub.paused.load(Ordering::Relaxed);
         let active = hub.capture_active.load(Ordering::Relaxed);
@@ -282,7 +358,11 @@ impl MenuController {
                 enc.fps
             )
         } else if active {
-            format!("Active · {} ({})", enc.codec.to_uppercase(), enc.backend.to_uppercase())
+            format!(
+                "Active · {} ({})",
+                enc.codec.to_uppercase(),
+                enc.backend.to_uppercase()
+            )
         } else {
             format!(
                 "Idle (On-Demand) · {} ({})",
@@ -343,6 +423,54 @@ impl MenuController {
             }
         }
     }
+
+    /// File transfer mode: a fixed status line and a folder icon.
+    fn update_files_ui(&self) {
+        let root = &self.ivars().cfg.files_root;
+        if let Some(it) = self.ivars().item_status.borrow().as_ref() {
+            it.setTitle(&NSString::from_str(&format!("File Transfer Mode · {root}")));
+        }
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        if let Some(btn) = self
+            .ivars()
+            .status_item
+            .borrow()
+            .as_ref()
+            .and_then(|s| s.button(mtm))
+        {
+            if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &NSString::from_str("folder"),
+                Some(&NSString::from_str("Voxl File Transfer")),
+            ) {
+                img.setTemplate(true);
+                btn.setImage(Some(&img));
+            }
+            btn.setTitle(&NSString::from_str(""));
+        }
+    }
+}
+
+/// Replaces this process with voxl started in the other mode, with the same flags
+/// otherwise. Same process ID, so launchd (KeepAlive) and its log files carry on; the
+/// listening socket closes on exec (close-on-exec) and the new image binds it again.
+/// Logging in again starts voxl with the LaunchAgent's own flags.
+fn restart_in_mode(files: bool) {
+    use std::os::unix::process::CommandExt;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = crate::args_for_mode(&args, files);
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            log::error!("cannot switch modes: {e}");
+            return;
+        }
+    };
+    let e = std::process::Command::new(exe).args(args).exec();
+    // Input has already been shut down: exit and let launchd start voxl again.
+    log::error!("cannot switch modes: {e}");
+    std::process::exit(1);
 }
 
 fn copy_to_clipboard(text: &str) {

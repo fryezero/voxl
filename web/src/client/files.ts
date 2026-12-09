@@ -1,6 +1,7 @@
 // Files panel: browse the shared folder and download (folders as zips), upload files
 // and folders with the buttons or by dropping them anywhere on the page. Uses the
-// server's /files HTTP API.
+// server's /files HTTP API. In file transfer mode (--mode=files) the panel is the
+// whole page (`standalone`) and there is no desktop behind it.
 import type { FilesConfig } from '../protocol';
 import type { App } from './app';
 import { el } from './app';
@@ -127,7 +128,25 @@ async function walk(entry: FileSystemEntry): Promise<Picked[]> {
 	return (await Promise.all(children.map(walk))).flat();
 }
 
-export function createFiles(app: App) {
+/** What the panel needs from the page: just the DOM in file transfer mode. */
+export type FilesHost = Pick<
+	App,
+	'tools' | 'kbd' | 'surface' | 'readOnly' | 'desk'
+>;
+
+/** The panel's settings without the stream's hello (file transfer mode). */
+export async function fetchFilesConfig(): Promise<FilesConfig> {
+	const r = await fetch(api('config', {}), { cache: 'no-store' });
+	if (!r.ok) throw new Error(`HTTP ${r.status}`);
+	return r.json();
+}
+
+export function createFiles(
+	app: FilesHost,
+	opts: { standalone?: boolean } = {}
+) {
+	const standalone = !!opts.standalone;
+	const where = standalone ? 'on this page' : 'on the screen';
 	const panel = el('files');
 	const list = el('files-list');
 	const crumbs = el('files-crumbs');
@@ -167,6 +186,16 @@ export function createFiles(app: App) {
 	function setup(f: FilesConfig | undefined) {
 		cfg = f && (f.upload || f.download) ? f : null;
 		app.tools.classList.toggle('files', !!cfg);
+		if (!cfg && standalone) {
+			panel.classList.add('open');
+			uploadBtn.style.display = uploadDirBtn.style.display = 'none';
+			footer.textContent = '';
+			empty(
+				'File transfer is turned off',
+				'This computer allows neither uploads nor downloads (--file-transfers=none).'
+			);
+			return;
+		}
 		if (!cfg) {
 			close();
 			return;
@@ -177,11 +206,13 @@ export function createFiles(app: App) {
 		uploadDirBtn.style.display = cfg.upload ? '' : 'none';
 		footer.textContent = [
 			cfg.upload &&
-				'Drop files or folders anywhere on the screen to upload them here.',
+				`Drop files or folders anywhere ${where} to upload them here.`,
 			cfg.download && 'Click a file to download it; folders download as zips.',
 		]
 			.filter(Boolean)
 			.join(' ');
+		// File transfer mode: the panel is the page, open from the start.
+		if (standalone && !panel.classList.contains('open')) open();
 	}
 	function open() {
 		if (!cfg) return;
@@ -194,6 +225,7 @@ export function createFiles(app: App) {
 		}, 3000);
 	}
 	function close() {
+		if (standalone) return;
 		panel.classList.remove('open');
 		clearInterval(poll);
 		poll = undefined;
@@ -254,7 +286,7 @@ export function createFiles(app: App) {
 			empty(
 				'No files yet',
 				cfg?.upload
-					? 'Drop files anywhere on the screen, or use Upload, to add them here.'
+					? `Drop files anywhere ${where}, or use Upload, to add them here.`
 					: 'Files in this folder will show up here.'
 			);
 		for (const en of entries) {
@@ -518,7 +550,12 @@ export function createFiles(app: App) {
 	});
 	// Esc closes the panel unless the remote screen has focus (it goes to the desktop then).
 	document.addEventListener('keydown', (e) => {
-		if (e.key === 'Escape' && e.target !== app.kbd && e.target !== app.surface)
+		if (
+			!standalone &&
+			e.key === 'Escape' &&
+			e.target !== app.kbd &&
+			e.target !== app.surface
+		)
 			close();
 	});
 

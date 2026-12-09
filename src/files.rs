@@ -69,11 +69,33 @@ impl Files {
         }
     }
 
+    /// What the web client needs to show the Files panel: the same object goes in the
+    /// stream's hello and answers GET /files/config (the file-transfer-only page).
+    pub fn config_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "upload": self.upload,
+            "download": self.download,
+            "dir": self.default_dir,
+            "drop": cfg!(target_os = "linux") && self.upload,
+        })
+    }
+
     fn rel(&self, p: &Path) -> String {
         p.strip_prefix(&self.root)
             .map(|r| r.to_string_lossy().into_owned())
             .unwrap_or_default()
     }
+}
+
+pub async fn config(State(f): State<Arc<Files>>) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        f.config_json().to_string(),
+    )
+        .into_response()
 }
 
 pub async fn list(State(f): State<Arc<Files>>, Query(q): Q) -> Response {

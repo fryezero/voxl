@@ -28,6 +28,8 @@ This is a fork of **[tembo/voxl](https://github.com/tembo/voxl)** focused on mac
   - **Stats overlay** toggle (FPS, Mbps, WebGPU/WebGL2/2D renderer, HW/SW decode, WT/WS transport, encoder backend/codec, queue)
   - **Quick shortcuts bar** (`Esc`, `Tab`, `⌘ Space`, `⌘ Tab`, `⌘ C`, `⌘ V`, `⌃ C`)
 - **Native macOS Menu Bar app (`src/mac/menubar.rs`):** Runs as a menu bar accessory (no Dock icon, disableable via `--no-menubar`) showing live viewer/encoder status, **Pause / Resume Streaming**, **Copy Public / Local URL**, clickable **Screen Recording** and **Accessibility** permission status links, **Open Logs**, and **Quit**.
+- **File transfer mode (`--mode=files`):** Runs voxl as a plain file server: the URL opens a full-window file browser (browse, download files or folders as zips, upload files and folders with the buttons or by drag-and-drop) under `--files-root`, with no screen capture, input, audio or Screen Recording/Accessibility prompts. `/ws`, `/stats`, `/screenshot`, `/record` and `/wait` are not served. The menu bar's **Switch to File Transfer Mode / Switch to Remote Desktop Mode** restarts voxl in place (same process, so launchd and the logs carry on) with the other mode; logging in again starts voxl with the LaunchAgent's own flags. `GET /files/config` returns the transfer settings in both modes.
+- **Launch scripts and Raycast commands (`scripts/voxl-launch.sh`, `scripts/raycast/`):** `voxl-launch.sh files|full|stop|status` loads the `com.tembo.voxl` launchd job in file transfer or full remote desktop mode, stops it, or reports what is running. voxl only runs when launched: the job's plist lives in `~/Library/Application Support/Voxl/` (one found in `~/Library/LaunchAgents` is moved there), so nothing starts it at login. It also switches the job to `KeepAlive { SuccessfulExit = false }`, so launchd restarts voxl after a crash but not after a deliberate quit, and starts the Cloudflare tunnel agent if it is installed but not loaded. `scripts/raycast/` has **Voxl Files**, **Voxl Full** and **Voxl Stop** Script Commands: add that folder in Raycast (Settings → Extensions → Script Commands → Add Directories). The menu bar's **Quit Voxl Completely** unloads the launchd job, so voxl stays closed until it is launched again.
 - **Persistent local Keychain code signing (`scripts/build-macos-app.sh`):** Builds, packages `/Applications/Voxl.app`, and signs with a persistent local `"Voxl Local Signing"` certificate in your login keychain so macOS Screen Recording and Accessibility permissions survive rebuilds.
 
 ## New CLI Flags
@@ -37,6 +39,7 @@ This is a fork of **[tembo/voxl](https://github.com/tembo/voxl)** focused on mac
 | `--codec` | `auto` (macOS), `h264` (other) | Video codec: `auto`, `h264`, `hevc`, or `h264-444` |
 | `--encoder` | `auto` | Encoder backend: `auto` (VideoToolbox on macOS, x264 elsewhere), `videotoolbox`, or `x264` |
 | `--on-demand` | `true` (macOS), `false` (other) | Suspend capture when no viewers or API requests are active |
+| `--mode` | `desktop` | `files` serves only the file browser (upload/download under `--files-root`); no capture or input |
 | `--webtransport` | `false` | Enable optional HTTP/3 QUIC WebTransport listener |
 | `--webtransport-port` | `port + 1` | UDP port for WebTransport |
 | `--no-menubar` | `false` | Disable the macOS menu bar icon |

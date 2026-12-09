@@ -715,6 +715,46 @@
 				color: var(--text-weak);
 			}
 
+			/* File transfer mode (--mode=files): the Files panel is the whole page, centered,
+			   with no desktop, toolbar or close button around it. */
+			body.files-only {
+				background: #141414;
+			}
+			body.files-only #surface,
+			body.files-only #tools,
+			body.files-only #stats,
+			body.files-only #shortcut-bar,
+			body.files-only #files-close {
+				display: none !important;
+			}
+			body.files-only #files {
+				top: 16px;
+				bottom: 16px;
+				left: 50%;
+				right: auto;
+				transform: translateX(-50%);
+				width: min(880px, calc(100vw - 32px));
+				font-size: 14px;
+				line-height: 18px;
+			}
+			body.files-only #files.open {
+				animation: none;
+			}
+			body.files-only #files header h2 {
+				font-size: 15px;
+			}
+			body.files-only .f-row {
+				height: 36px;
+			}
+			@media (max-width: 600px) {
+				body.files-only #files {
+					top: 0;
+					bottom: 0;
+					width: 100vw;
+					border-radius: 0;
+				}
+			}
+
 			/* Drop target: a dialog-style card over a scrim. */
 			#drop {
 				position: fixed;
@@ -871,7 +911,9 @@
 				cursor: pointer;
 				padding: 0 4px;
 				white-space: nowrap;
-				transition: background-color 0.12s, color 0.12s;
+				transition:
+					background-color 0.12s,
+					color 0.12s;
 			}
 			.s-seg button:hover:not(:disabled) {
 				background: var(--state-hover);
@@ -1090,7 +1132,12 @@
 					aria-expanded="false"
 					aria-controls="settings-menu">
 					<svg class="i" viewBox="0 0 24 24" fill="none">
-						<circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="2" />
+						<circle
+							cx="12"
+							cy="12"
+							r="3"
+							stroke="currentColor"
+							stroke-width="2" />
 						<path
 							d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"
 							stroke="currentColor"
@@ -1104,7 +1151,9 @@
 						<span class="s-label">Quality Preset</span>
 						<div class="s-seg" id="set-preset">
 							<button type="button" data-val="crisp">Crisp</button>
-							<button type="button" data-val="balanced" class="on">Balanced</button>
+							<button type="button" data-val="balanced" class="on">
+								Balanced
+							</button>
 							<button type="button" data-val="smooth">Smooth</button>
 							<button type="button" data-val="low">Low BW</button>
 						</div>
@@ -1138,7 +1187,11 @@
 					<div class="s-row" id="set-audio-row">
 						<span class="s-label">Desktop Audio</span>
 						<div class="s-audio">
-							<button id="set-mute" class="ib sm" type="button" title="Mute / Unmute">
+							<button
+								id="set-mute"
+								class="ib sm"
+								type="button"
+								title="Mute / Unmute">
 								<svg class="i" viewBox="0 0 24 24" fill="none">
 									<path
 										d="M11 5L6 9H2V15H6L11 19V5Z"
@@ -1153,16 +1206,29 @@
 										stroke-linecap="round" />
 								</svg>
 							</button>
-							<input id="set-vol" type="range" min="0" max="100" value="100" aria-label="Volume" />
+							<input
+								id="set-vol"
+								type="range"
+								min="0"
+								max="100"
+								value="100"
+								aria-label="Volume" />
 						</div>
 					</div>
 					<div class="s-div"></div>
 					<div class="s-row inline">
-						<label class="s-toggle"><input id="set-sharp" type="checkbox" />Text Sharpening (CAS)</label>
+						<label class="s-toggle"
+							><input id="set-sharp" type="checkbox" />Text Sharpening
+							(CAS)</label
+						>
 					</div>
 					<div class="s-row inline">
-						<label class="s-toggle"><input id="set-stats" type="checkbox" />Stats Overlay</label>
-						<label class="s-toggle"><input id="set-shortcuts" type="checkbox" />Shortcuts</label>
+						<label class="s-toggle"
+							><input id="set-stats" type="checkbox" />Stats Overlay</label
+						>
+						<label class="s-toggle"
+							><input id="set-shortcuts" type="checkbox" />Shortcuts</label
+						>
 					</div>
 				</div>
 			</div>

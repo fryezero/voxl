@@ -34,11 +34,14 @@ pub struct AppState {
     /// The page's icon and its content type (--favicon).
     pub favicon: Bytes,
     pub favicon_type: &'static str,
+    /// --mode=files: no desktop at all, the page is only the file browser.
+    pub files_only: bool,
 }
 
 /// The web client's page, titled `title` (--title): the browser tab, and the name of
-/// the app if a viewer installs it.
-pub fn index_html(title: &str) -> Bytes {
+/// the app if a viewer installs it. With `files_only` (--mode=files) the same page opens
+/// as a full-window file browser instead of the desktop stream.
+pub fn index_html(title: &str, files_only: bool) -> Bytes {
     let mut escaped = String::with_capacity(title.len());
     for c in title.chars() {
         match c {
@@ -50,7 +53,13 @@ pub fn index_html(title: &str) -> Bytes {
             c => escaped.push(c),
         }
     }
-    Bytes::from(include_str!("../web/index.html").replace("{{title}}", &escaped))
+    let page = include_str!("../web/index.html").replace("{{title}}", &escaped);
+    let page = if files_only {
+        page.replacen("<body>", r#"<body class="files-only">"#, 1)
+    } else {
+        page
+    };
+    Bytes::from(page)
 }
 
 /// The page's icon (--favicon): that file's bytes and content type, or voxl's own icon.
@@ -136,10 +145,24 @@ macro_rules! bundled {
 pub fn router(state: AppState) -> Router {
     use crate::files;
     let file_routes = Router::new()
+        .route("/files/config", get(files::config))
         .route("/files/list", get(files::list))
         .route("/files/download", get(files::download))
         .route("/files/upload", axum::routing::put(files::upload))
         .with_state(state.files.clone());
+    // --mode=files: the page, its script and the file API; no stream, input, recording
+    // or stats, since nothing captures the desktop.
+    if state.files_only {
+        return Router::new()
+            .route("/", get(index))
+            .route("/index.html", get(index))
+            .route("/client.js", bundled!("client.js"))
+            .route("/favicon.ico", get(favicon_route))
+            .route("/inter.woff2", asset!("inter.woff2", "font/woff2"))
+            .route("/healthz", get(|| async { "ok" }))
+            .with_state(state)
+            .merge(file_routes);
+    }
     use crate::record;
     let record_routes = Router::new()
         .route("/screenshot", get(record::screenshot))
@@ -617,6 +640,7 @@ mod tests {
             index: Bytes::new(),
             favicon: Bytes::new(),
             favicon_type: "image/x-icon",
+            files_only: false,
         };
         let (tx, _rx) = mpsc::unbounded_channel();
         let client = hub.add_client(tx);
@@ -665,11 +689,17 @@ mod tests {
             index: Bytes::new(),
             favicon: Bytes::new(),
             favicon_type: "image/x-icon",
+            files_only: false,
         };
         let (tx, _rx) = mpsc::unbounded_channel();
         let client = hub.add_client(tx);
         let mut rtts = Default::default();
-        handle_text(&s_ro, &client, "cf,preset=crisp,codec=hevc,fps=120", &mut rtts);
+        handle_text(
+            &s_ro,
+            &client,
+            "cf,preset=crisp,codec=hevc,fps=120",
+            &mut rtts,
+        );
         assert!(
             hub.config_req.lock().is_none(),
             "read-only viewer must not alter config"
@@ -677,7 +707,12 @@ mod tests {
 
         let mut s_rw = s_ro;
         s_rw.read_only = false;
-        handle_text(&s_rw, &client, "cf,preset=crisp,codec=hevc,fps=120", &mut rtts);
+        handle_text(
+            &s_rw,
+            &client,
+            "cf,preset=crisp,codec=hevc,fps=120",
+            &mut rtts,
+        );
         let req = hub.config_req.lock().take().expect("config_req populated");
         assert_eq!(req.codec, Some(crate::encoder::Codec::Hevc));
         assert_eq!(req.fps, Some(120));

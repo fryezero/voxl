@@ -34,9 +34,9 @@ mod server;
 mod tls;
 mod video;
 mod wait;
-mod wt;
 #[cfg(windows)]
 mod win;
+mod wt;
 #[cfg(target_os = "linux")]
 mod xdnd;
 
@@ -81,6 +81,48 @@ fn range_max(v: Option<&String>, default: f64) -> f64 {
 pub(crate) fn truthy(v: Option<&String>, default: bool) -> bool {
     v.map(|s| matches!(s.as_str(), "true" | "1" | "yes" | "on"))
         .unwrap_or(default)
+}
+
+/// `--mode=files` (or `--files-only`): serve only file transfers. Nothing captures the
+/// screen, takes input or plays audio, and the page is just the file browser.
+pub(crate) fn files_only(a: &HashMap<String, String>) -> bool {
+    match a
+        .get("mode")
+        .map(|m| m.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("files" | "file" | "file-transfer" | "files-only") => true,
+        Some(_) => false,
+        None => truthy(a.get("files-only"), false),
+    }
+}
+
+/// The command line `args` (without the program name) switched to file-transfer-only
+/// mode or back to the desktop: any --mode / --files-only flag is replaced. Used to
+/// restart in the other mode from the menu bar.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn args_for_mode(args: &[String], files: bool) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len() + 1);
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let key = a
+            .strip_prefix("--")
+            .map(|k| k.split_once('=').map_or(k, |(k, _)| k).replace('_', "-"));
+        if matches!(key.as_deref(), Some("mode" | "files-only")) {
+            // `--mode files`: the value is the next argument (see parse_args).
+            if !a.contains('=') && args.get(i + 1).is_some_and(|n| !n.starts_with("--")) {
+                i += 1;
+            }
+        } else {
+            out.push(args[i].clone());
+        }
+        i += 1;
+    }
+    if files {
+        out.push("--mode=files".into());
+    }
+    out
 }
 
 /// Runs the server with these command-line flags (without the program name) until it's
@@ -134,10 +176,17 @@ async fn serve(a: HashMap<String, String>) {
         .or_else(|| a.get("display").cloned());
     #[cfg(not(target_os = "linux"))]
     let display = a.get("display").cloned();
+    let files_only = files_only(&a);
+    // Display selection and the Screen Recording / Accessibility prompts are only for
+    // streaming the desktop.
     #[cfg(target_os = "macos")]
-    mac::init(&a);
+    if !files_only {
+        mac::init(&a);
+    }
     #[cfg(windows)]
-    win::init(&a);
+    if !files_only {
+        win::init(&a);
+    }
     // A Mac's or a PC's own screen is only served locally unless --addr says otherwise;
     // a VM's X11 display sits behind the platform's proxy.
     let default_addr = if cfg!(not(target_os = "linux")) {
@@ -213,7 +262,7 @@ async fn serve(a: HashMap<String, String>) {
         to_server: matches!(clip, "true" | "in"),
         to_client: matches!(clip, "true" | "out"),
     };
-    let audio_on = truthy(a.get("audio-enabled"), true);
+    let audio_on = !files_only && truthy(a.get("audio-enabled"), true);
     #[cfg(all(target_os = "linux", not(feature = "pulseaudio")))]
     let audio_on = audio_on && {
         log::info!("desktop audio off: this voxl was built without PulseAudio");
@@ -231,7 +280,7 @@ async fn serve(a: HashMap<String, String>) {
     if enable_resize && read_only {
         log::warn!("--enable-resize is ignored with --read-only: viewers can't resize the desktop");
     }
-    let screen = (enable_resize && !read_only)
+    let screen = (enable_resize && !read_only && !files_only)
         .then(|| match screen::Screen::open(display.as_deref()) {
             Ok(s) => {
                 log::info!("dynamic resolution on, up to {}x{}", s.max().0, s.max().1);
@@ -255,7 +304,11 @@ async fn serve(a: HashMap<String, String>) {
     #[cfg(windows)]
     let default_scale = win::dpi_scale();
     let resize_scale = range_max(a.get("resize-scale"), default_scale);
-    if let Err(e) = video::spawn(vcfg, hub.clone(), screen) {
+    if files_only {
+        log::info!(
+            "file transfer mode: the desktop is not streamed, the page only transfers files"
+        );
+    } else if let Err(e) = video::spawn(vcfg, hub.clone(), screen) {
         log::error!("video init failed: {e}");
         std::process::exit(1);
     }
@@ -272,7 +325,7 @@ async fn serve(a: HashMap<String, String>) {
                 .collect()
         })
         .unwrap_or_default();
-    if radius > 0 || !named.is_empty() {
+    if !files_only && (radius > 0 || !named.is_empty()) {
         #[cfg(target_os = "linux")]
         if let Err(e) = corners::spawn(display.clone(), radius, named) {
             log::warn!("rounded corners unavailable: {e}");
@@ -280,17 +333,19 @@ async fn serve(a: HashMap<String, String>) {
         #[cfg(not(target_os = "linux"))]
         log::info!("--round-corners/--round-windows only apply to X11 desktops");
     }
-    let clipboard = match desktop::spawn(display.clone(), hub.clone(), clip_mode) {
-        Ok(h) => Some(h),
-        Err(e) => {
-            log::error!("cursor/clipboard init failed: {e}");
-            None
+    if !files_only {
+        let clipboard = match desktop::spawn(display.clone(), hub.clone(), clip_mode) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                log::error!("cursor/clipboard init failed: {e}");
+                None
+            }
+        };
+        let px_per_notch = range_max(a.get("scroll-px-per-notch"), 180.0);
+        match input::spawn(display.clone(), clipboard, px_per_notch) {
+            Ok(tx) => *hub.input.lock() = Some(tx),
+            Err(e) => log::error!("input init failed: {e}"),
         }
-    };
-    let px_per_notch = range_max(a.get("scroll-px-per-notch"), 180.0);
-    match input::spawn(display.clone(), clipboard, px_per_notch) {
-        Ok(tx) => *hub.input.lock() = Some(tx),
-        Err(e) => log::error!("input init failed: {e}"),
     }
     #[cfg(any(not(target_os = "linux"), feature = "pulseaudio"))]
     if audio_on {
@@ -307,6 +362,9 @@ async fn serve(a: HashMap<String, String>) {
         .get("file-transfers")
         .cloned()
         .unwrap_or_else(|| "upload,download".into());
+    if files_only && transfers.trim() == "none" {
+        log::warn!("--mode=files with --file-transfers=none: the page has nothing to offer");
+    }
     let root = a
         .get("files-root")
         .cloned()
@@ -330,6 +388,8 @@ async fn serve(a: HashMap<String, String>) {
         max_upload_bytes: (range_max(a.get("max-upload-mb"), 0.0) * 1048576.0) as u64,
     });
     log::info!("file transfer: {transfers} under {}", files.root.display());
+    #[cfg(target_os = "macos")]
+    let files_root = files.root.display().to_string();
     // --microphone-enabled (as in selkies): browser microphone -> a FIFO that a
     // PulseAudio module-pipe-source reads as the VM's microphone, or on macOS an
     // output device that loops back to an input (BlackHole and the like).
@@ -348,7 +408,7 @@ async fn serve(a: HashMap<String, String>) {
     let mic_sink = truthy(a.get("microphone-enabled"), false)
         .then(|| win::mic::find_device(a.get("microphone-device").map(|s| s.as_str())))
         .flatten();
-    let mic = truthy(a.get("microphone-enabled"), false)
+    let mic = (!files_only && truthy(a.get("microphone-enabled"), false))
         .then_some(())
         .and(mic_sink)
         .map(|sink| mic::spawn(sink, hub.clone()));
@@ -360,10 +420,7 @@ async fn serve(a: HashMap<String, String>) {
         if read_only {
             extra.insert("readOnly".into(), true.into());
         }
-        extra.insert(
-            "files".into(),
-            serde_json::json!({"upload": files.upload, "download": files.download, "dir": files.default_dir, "drop": cfg!(target_os = "linux") && files.upload}),
-        );
+        extra.insert("files".into(), files.config_json());
         if resize_on {
             extra.insert(
                 "resize".into(),
@@ -394,11 +451,19 @@ async fn serve(a: HashMap<String, String>) {
         ),
         // --title: the browser tab's title.
         index: server::index_html(
-            a.get("title")
-                .map_or("Voxl Computer Stream", |t| t.as_str()),
+            a.get("title").map_or(
+                if files_only {
+                    "Voxl File Transfer"
+                } else {
+                    "Voxl Computer Stream"
+                },
+                |t| t.as_str(),
+            ),
+            files_only,
         ),
         favicon,
         favicon_type,
+        files_only,
     };
     // --allowed-hosts and --allowed-origins: the host names and other sites voxl answers
     // besides IP addresses, localhost and its own page (see access.rs).
@@ -437,8 +502,8 @@ async fn serve(a: HashMap<String, String>) {
         names.dedup();
         names
     };
-    let wt_enabled =
-        truthy(a.get("webtransport"), false) || a.contains_key("webtransport-port");
+    let wt_enabled = !files_only
+        && (truthy(a.get("webtransport"), false) || a.contains_key("webtransport-port"));
     if wt_enabled {
         let wt_port: u16 = a
             .get("webtransport-port")
@@ -500,6 +565,8 @@ async fn serve(a: HashMap<String, String>) {
             mac::menubar::MenuConfig {
                 public_url,
                 local_url: page.clone(),
+                files_only,
+                files_root: files_root.clone(),
             },
         );
     }
@@ -539,4 +606,54 @@ async fn serve(a: HashMap<String, String>) {
         let _ = tcp.set_nodelay(true);
     });
     axum::serve(listener, app).await.unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn mode_flag_selects_file_transfer_only() {
+        let on = |v: &[&str]| files_only(&parse_args(args(v)));
+        assert!(!on(&["--port=6901"]));
+        assert!(on(&["--mode=files"]));
+        assert!(on(&["--mode", "files"]));
+        assert!(on(&["--mode=Files"]));
+        assert!(on(&["--files-only"]));
+        assert!(on(&["--files_only=true"]));
+        assert!(!on(&["--mode=desktop"]));
+        assert!(!on(&["--mode=desktop", "--files-only"]));
+    }
+
+    #[test]
+    fn switching_modes_keeps_other_flags() {
+        let base = args(&[
+            "--addr=127.0.0.1",
+            "--port",
+            "6901",
+            "--allowed-hosts=a.example",
+        ]);
+        let files = args_for_mode(&base, true);
+        assert_eq!(files[..base.len()], base[..]);
+        assert_eq!(files.last().unwrap(), "--mode=files");
+        assert!(files_only(&parse_args(files.clone())));
+        // And back: every spelling of the mode flag is dropped.
+        let back = args_for_mode(&files, false);
+        assert_eq!(back, base);
+        let messy = args(&[
+            "--mode",
+            "files",
+            "--port=1",
+            "--files-only",
+            "true",
+            "--x",
+            "--mode=files",
+        ]);
+        assert_eq!(args_for_mode(&messy, false), args(&["--port=1", "--x"]));
+        assert!(!files_only(&parse_args(args_for_mode(&messy, false))));
+    }
 }

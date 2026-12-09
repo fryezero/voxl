@@ -9,6 +9,9 @@ WebSocket, and prints a link that signs you in. Flags take --name=value or
 
 Server:
   --addr, --port                listen address (default ADDR_DEFAULT, 6901)
+  --mode                        desktop (default) or files: files serves only the
+                                file browser (upload and download under
+                                --files-root), with no screen capture or input
   --title                       the page's title (default: Voxl Computer Stream)
   --favicon                     the page's icon: an .ico, .png, .gif, .webp or .svg
                                 file (default: voxl's own)

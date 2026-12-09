@@ -7,7 +7,7 @@ import { el } from './app';
 import { createAudio } from './audio';
 import { createClipboard } from './clipboard';
 import { createCursor } from './cursor';
-import { createFiles } from './files';
+import { createFiles, fetchFilesConfig } from './files';
 import { setupKeyboard } from './keyboard';
 import { createMic } from './mic';
 import { setupPointer } from './pointer';
@@ -25,7 +25,36 @@ function blocksInput(app: App, command: string): boolean {
 	);
 }
 
+/** --mode=files: the page is only the file browser; no stream, worker or input. */
+function filesOnly() {
+	const statusEl = el('status');
+	statusEl.style.display = 'none';
+	const files = createFiles(
+		{
+			tools: el('tools'),
+			kbd: el<HTMLTextAreaElement>('kbd'),
+			surface: el('surface'),
+			readOnly: false,
+			desk: { w: 0, h: 0 },
+		},
+		{ standalone: true }
+	);
+	const load = async () => {
+		try {
+			files.setup(await fetchFilesConfig());
+			statusEl.style.display = 'none';
+		} catch {
+			statusEl.style.display = '';
+			statusEl.textContent = 'Can’t reach the computer. Retrying…';
+			setTimeout(load, 3000);
+		}
+	};
+	void load();
+}
+
 function main() {
+	// The server marks the page in file transfer mode (index_html in src/server.rs).
+	if (document.body.classList.contains('files-only')) return filesOnly();
 	const canvas = el<HTMLCanvasElement>('screen');
 	const statusEl = el('status');
 	const statsEl = el('stats');
@@ -205,9 +234,7 @@ function main() {
 				window.voxlStats = m;
 				if (showStats) {
 					statsEl.style.display = 'block';
-					const encTag = encInfo
-						? `${encInfo.codec} (${encInfo.backend})`
-						: '';
+					const encTag = encInfo ? `${encInfo.codec} (${encInfo.backend})` : '';
 					const decTag = m.hwDecode ? 'HW' : 'SW';
 					const renderTag = m.renderer.toUpperCase();
 					const txTag = m.transport.toUpperCase();
